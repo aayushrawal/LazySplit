@@ -45,6 +45,20 @@ export async function splitwiseRoutes(app: FastifyInstance): Promise<void> {
     return { friends };
   });
 
+  app.get("/v1/splitwise/groups", { preHandler: requireUser }, async (request) => {
+    const { refresh } = z.object({ refresh: z.literal("true").optional() }).parse(request.query);
+    const load = () => pool.query<{ groups: unknown[] | null; self_id: number | null }>(
+      `SELECT c.groups, (c.splitwise_user->>'id')::bigint AS self_id
+       FROM provider_connections p LEFT JOIN splitwise_cache c ON c.user_id=p.user_id
+       WHERE p.user_id=$1 AND p.provider='splitwise' AND p.status='active'`, [request.userID]);
+    let cached = (await load()).rows[0];
+    if (cached && (refresh || !cached.groups)) {
+      await refreshCache(request.userID);
+      cached = (await load()).rows[0];
+    }
+    return { groups: visibleGroups(cached?.groups ?? [], Number(cached?.self_id)) };
+  });
+
   app.delete("/v1/splitwise", { preHandler: requireUser }, async (request) => {
     await transaction(async (client) => {
       await client.query("DELETE FROM splitwise_cache WHERE user_id=$1", [request.userID]);
@@ -70,6 +84,23 @@ export async function splitwiseRoutes(app: FastifyInstance): Promise<void> {
     const responseBody = { expenseID: result };
     await pool.query("UPDATE idempotency_keys SET status_code=200,response=$1::jsonb WHERE user_id=$2 AND idempotency_key=$3", [JSON.stringify(responseBody), request.userID, key]);
     return responseBody;
+  });
+}
+
+export function visibleGroups(raw: unknown[], selfID: number) {
+  if (!Number.isSafeInteger(selfID) || selfID <= 0) return [];
+  const schema = z.object({
+    id: z.number().int().positive(), name: z.string(),
+    members: z.array(z.object({ id: z.number().int(), first_name: z.string().nullable().optional(), last_name: z.string().nullable().optional() }))
+  });
+  return raw.flatMap((entry) => {
+    const group = schema.safeParse(entry);
+    if (!group.success || !group.data.members.some((member) => member.id === selfID)) return [];
+    const { id, name, members } = group.data;
+    const others = new Map(members.filter((member) => member.id > 0 && member.id !== selfID).map((member) => [
+      member.id, { id: member.id, firstName: member.first_name || "Member", lastName: member.last_name ?? null }
+    ]));
+    return [{ id, name, members: [...others.values()] }];
   });
 }
 

@@ -4,6 +4,8 @@ struct FriendsManagementView: View {
     @Environment(AppSession.self) private var session
     @State private var friends: [SplitwiseFriend] = []
     @State private var groups: [FriendGroup] = []
+    @State private var splitwiseGroups: [SplitwiseGroup] = []
+    @State private var splitwiseGroupsError: String?
     @State private var sort: FriendSort = .custom
     @State private var renamingFriend: SplitwiseFriend?
     @State private var groupEditor: GroupEditorContext?
@@ -35,7 +37,7 @@ struct FriendsManagementView: View {
                 Text(sort == .mostInteracted ? "Based on how often each person appears in your published LazySplit expenses." : sort == .custom ? "Use Edit to drag friends into your preferred order." : "Uses your local nickname when one is set.")
             }
 
-            Section("Groups") {
+            Section("LazySplit groups") {
                 Button { groupEditor = GroupEditorContext(group: nil) } label: { Label("Create a group", systemImage: "person.3.fill") }
                 if groups.isEmpty {
                     Text("Create groups for roommates, trips, or people you split with often.").font(.subheadline).foregroundStyle(.secondary)
@@ -53,6 +55,23 @@ struct FriendsManagementView: View {
                         }
                     }
                     .swipeActions { Button("Delete", role: .destructive) { Task { await delete(group) } } }
+                }
+            }
+
+            if !session.isDemoMode {
+                Section {
+                    ForEach(splitwiseGroups) { group in
+                        DisclosureGroup(group.name) {
+                            ForEach(group.members) { member in Text(member.displayName) }
+                            if group.members.isEmpty { Text("No other members").foregroundStyle(.secondary) }
+                        }
+                    }
+                    if let splitwiseGroupsError { Text(splitwiseGroupsError).foregroundStyle(.secondary) }
+                    else if splitwiseGroups.isEmpty && !loading {
+                        Text("No groups found. Connect Splitwise in Accounts, then tap Refresh.").foregroundStyle(.secondary)
+                    }
+                } header: { Text("Splitwise groups") } footer: {
+                    Text("Choose a Splitwise group in the split editor to file an expense there. Members aren’t added to your LazySplit friends list.")
                 }
             }
 
@@ -81,7 +100,7 @@ struct FriendsManagementView: View {
         .navigationTitle("People")
         .toolbar {
             ToolbarItem(placement: .topBarLeading) { if sort == .custom && !friends.isEmpty { EditButton() } }
-            ToolbarItem(placement: .topBarTrailing) { Button { Task { await load() } } label: { Label("Refresh", systemImage: "arrow.clockwise") }.disabled(loading) }
+            ToolbarItem(placement: .topBarTrailing) { Button { Task { await load(refreshSplitwise: true) } } label: { Label("Refresh", systemImage: "arrow.clockwise") }.disabled(loading) }
         }
         .task { await load() }
         .sheet(isPresented: $showingAddFriends) {
@@ -102,12 +121,13 @@ struct FriendsManagementView: View {
         }
     }
 
-    @MainActor private func load() async {
+    @MainActor private func load(refreshSplitwise: Bool = false) async {
         loading = true; defer { loading = false }
         if session.isDemoMode {
             friends = session.demoFriends
             return
         }
+        async let remoteGroups = session.api.splitwiseGroups(refresh: refreshSplitwise)
         do {
             async let loadedFriends = session.api.friends()
             async let loadedGroups = session.api.friendGroups()
@@ -115,6 +135,10 @@ struct FriendsManagementView: View {
             groups = try await loadedGroups
             message = nil
         } catch { message = error.localizedDescription }
+        do {
+            splitwiseGroups = try await remoteGroups
+            splitwiseGroupsError = nil
+        } catch { splitwiseGroupsError = "Could not load Splitwise groups: \(error.localizedDescription)" }
     }
 
     private func moveFriends(from source: IndexSet, to destination: Int) {

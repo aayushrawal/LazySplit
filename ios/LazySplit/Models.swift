@@ -241,6 +241,19 @@ struct SplitwiseFriend: Identifiable, Codable, Hashable {
     }
 }
 
+struct SplitwiseGroup: Identifiable, Decodable {
+    let id: Int
+    let name: String
+    let members: [Member]
+
+    struct Member: Identifiable, Decodable {
+        let id: Int
+        let firstName: String
+        let lastName: String?
+        var displayName: String { [firstName, lastName].compactMap { $0 }.joined(separator: " ") }
+    }
+}
+
 struct FriendGroup: Identifiable, Codable, Hashable {
     let id: UUID
     let name: String

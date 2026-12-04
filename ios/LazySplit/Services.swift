@@ -207,6 +207,11 @@ actor APIClient {
         return url
     }
 
+    func splitwiseGroups(refresh: Bool = false) async throws -> [SplitwiseGroup] {
+        let response: SplitwiseGroupsResponse = try await request("/v1/splitwise/groups" + (refresh ? "?refresh=true" : ""))
+        return response.groups.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
     func disconnectPlaid() async throws {
         let _: EmptyResponse = try await request("/v1/plaid", method: "DELETE")
     }
@@ -395,6 +400,7 @@ private struct FriendAliasBody: Encodable { let alias: String? }
 private struct FriendOrderBody: Encodable { let friendIDs: [Int] }
 private struct FriendGroupBody: Encodable { let name: String; let friendIDs: [Int] }
 private struct FriendGroupsResponse: Decodable { let groups: [FriendGroup] }
+private struct SplitwiseGroupsResponse: Decodable { let groups: [SplitwiseGroup] }
 private struct FriendGroupResponse: Decodable { let group: FriendGroup }
 struct HostedPlaidLink: Sendable { let sessionID: UUID; let url: URL }
 struct HostedPlaidStatus: Sendable { let state: String; let connectedCount: Int; let message: String? }
