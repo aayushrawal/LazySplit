@@ -53,9 +53,9 @@ final class AppSession {
     var isRefreshingTransactions = false
     var transactionRefreshError: String?
     var reviewSyncError: String?
-    private var isSyncingReviews = false
-    private var scheduledReviewPersistence: Task<Void, Never>?
-    private var scheduledReviewSync: Task<Void, Never>?
+    @ObservationIgnored private var pendingReviews: [UUID: TransactionRecord] = [:]
+    @ObservationIgnored private var reviewSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var scheduledReviewSync: Task<Void, Never>?
     private var lastRefreshFinishedAt: Date?
     private static let transactionSyncKey = "transactions.lastSuccessfulSyncAt"
     let api = APIClient()
@@ -147,71 +147,110 @@ final class AppSession {
         }
     }
 
-    func syncReviewDecisions(in context: ModelContext) async {
-        guard !isDemoMode, isAuthenticated, !isSyncingReviews else { return }
-        isSyncingReviews = true
-        defer { isSyncingReviews = false }
-        let token = KeychainStore.read("sessionToken")
-        do {
-            // Preserve personal/shared decisions made in versions that only saved them locally.
-            let legacyDescriptor = FetchDescriptor<TransactionRecord>(predicate: #Predicate {
-                !$0.isDemo && !$0.reviewHasSynced && ($0.stateRaw == "personal" || $0.stateRaw == "sharedDraft")
-            })
-            let legacy = try context.fetch(legacyDescriptor)
-            for record in legacy {
-                record.reviewNeedsSync = true
+    func classify(_ record: TransactionRecord, as state: ReviewState, in context: ModelContext) {
+        classify([(record, state)], in: context)
+    }
+
+    func classify(_ changes: [(TransactionRecord, ReviewState)], in context: ModelContext) {
+        var needsSync = false
+        for (record, state) in changes {
+            guard !record.isDeleted, record.canClassify, record.state != state, !record.isRemovedFromSource else { continue }
+            record.state = state
+            record.reviewNeedsSync = !isDemoMode
+            if !isDemoMode {
+                pendingReviews[record.id] = record
+                needsSync = true
             }
-            if !legacy.isEmpty { try context.save() }
-            // Fetch only dirty review rows. Fetching the full multi-year ledger here
-            // blocked the main actor after every swipe and made the UI appear frozen.
-            let pendingDescriptor = FetchDescriptor<TransactionRecord>(predicate: #Predicate {
-                !$0.isDemo && $0.reviewNeedsSync
-            })
-            let pending = try context.fetch(pendingDescriptor)
-            for batchStart in stride(from: 0, to: pending.count, by: 500) {
-                guard !isDemoMode, isAuthenticated, KeychainStore.read("sessionToken") == token else { return }
-                let batch = Array(pending[batchStart..<min(batchStart + 500, pending.count)])
-                let versions = Dictionary(uniqueKeysWithValues: batch.map { ($0.id, $0.state) })
-                try await api.setReviews(batch.map { ReviewUpdate(id: $0.id, state: $0.state) })
-                guard !isDemoMode, isAuthenticated, KeychainStore.read("sessionToken") == token else { return }
-                for record in batch where record.state == versions[record.id] {
-                    record.reviewNeedsSync = false; record.reviewHasSynced = true
+        }
+        // The UI context autosaves these local changes. Do not force a disk save
+        // on the gesture path or send a context-bound model to another executor.
+        guard needsSync else { return }
+        scheduledReviewSync?.cancel()
+        scheduledReviewSync = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(350)) }
+            catch { return }
+            await self?.syncReviewDecisions(in: context, recoverOffline: false)
+        }
+    }
+
+    func syncReviewDecisions(in context: ModelContext, recoverOffline: Bool = true) async {
+        guard !isDemoMode, isAuthenticated, let token = KeychainStore.read("sessionToken") else { return }
+        if let active = reviewSyncTask {
+            await active.value
+            if !recoverOffline { return }
+            if !isAuthenticated || KeychainStore.read("sessionToken") != token { return }
+        }
+        if let active = reviewSyncTask { await active.value; return }
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.drainReviews(in: context, token: token, recoverOffline: recoverOffline)
+            self.reviewSyncTask = nil
+        }
+        reviewSyncTask = task
+        await task.value
+    }
+
+    private func drainReviews(in context: ModelContext, token: String, recoverOffline: Bool) async {
+        do {
+            if recoverOffline {
+                let container = context.container
+                // Only identifiers cross executors. A separate context performs the
+                // recovery query without materializing the ledger on the UI thread.
+                let ids = try await Task.detached(priority: .utility) {
+                    let background = ModelContext(container)
+                    let descriptor = FetchDescriptor<TransactionRecord>(predicate: #Predicate {
+                        !$0.isDemo && !$0.isRemovedFromSource && ($0.reviewNeedsSync ||
+                            (!$0.reviewHasSynced && ($0.stateRaw == "personal" || $0.stateRaw == "sharedDraft")))
+                    })
+                    return try background.fetchIdentifiers(descriptor)
+                }.value
+                guard !isDemoMode, KeychainStore.read("sessionToken") == token else { return }
+                for id in ids {
+                    guard let record = context.model(for: id) as? TransactionRecord, !record.isDeleted,
+                          record.reviewNeedsSync || (!record.reviewHasSynced && [.personal, .sharedDraft].contains(record.state)) else { continue }
+                    pendingReviews[record.id] = record
                 }
-                try context.save()
+            }
+            while !pendingReviews.isEmpty {
+                guard !isDemoMode, isAuthenticated, KeychainStore.read("sessionToken") == token else { return }
+                let records = Array(pendingReviews.prefix(500))
+                var batch: [(id: UUID, state: ReviewState, version: Date)] = []
+                for (id, record) in records {
+                    guard !record.isDeleted, !record.isRemovedFromSource,
+                          [.needsReview, .personal, .sharedDraft, .queued].contains(record.state) else {
+                        pendingReviews.removeValue(forKey: id); continue
+                    }
+                    batch.append((id, record.state, record.updatedAt))
+                }
+                try await api.setReviews(batch.map { ReviewUpdate(id: $0.id, state: $0.state) }, sessionToken: token)
+                guard !isDemoMode, isAuthenticated, KeychainStore.read("sessionToken") == token else { return }
+                for entry in batch {
+                    guard let record = pendingReviews[entry.id], !record.isDeleted else {
+                        pendingReviews.removeValue(forKey: entry.id); continue
+                    }
+                    // If Undo or another swipe landed during the request, send its
+                    // newer version next instead of acknowledging the wrong state.
+                    guard record.updatedAt == entry.version else { continue }
+                    record.reviewNeedsSync = false
+                    record.reviewHasSynced = true
+                    pendingReviews.removeValue(forKey: entry.id)
+                }
             }
             reviewSyncError = nil
         } catch {
+            guard !isDemoMode, isAuthenticated, KeychainStore.read("sessionToken") == token else { return }
             reviewSyncError = "Review changes are saved on this phone and will retry on refresh: \(error.localizedDescription)"
         }
     }
 
-    func scheduleReviewSync(in context: ModelContext) {
+    private func resetReviewQueue() {
         scheduledReviewSync?.cancel()
-        scheduledReviewSync = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(500)) }
-            catch { return }
-            guard !Task.isCancelled, let self else { return }
-            await self.syncReviewDecisions(in: context)
-        }
-    }
-
-    func scheduleReviewPersistence(in context: ModelContext) {
-        scheduledReviewPersistence?.cancel()
-        scheduledReviewPersistence = Task { [weak self] in
-            // Let SwiftUI present the new classification before doing disk I/O.
-            do { try await Task.sleep(for: .milliseconds(25)) }
-            catch { return }
-            guard !Task.isCancelled, let self else { return }
-            do {
-                try context.save()
-                self.scheduleReviewSync(in: context)
-            } catch {
-                self.reviewSyncError = "Could not save review changes: \(error.localizedDescription)"
-            }
-        }
+        pendingReviews.removeAll()
+        reviewSyncError = nil
     }
 
     func useDemoMode() {
+        resetReviewQueue()
         demoAccounts = []
         demoFriends = []
         KeychainStore.delete("sessionToken")
@@ -223,6 +262,7 @@ final class AppSession {
     }
 
     func completeAuthentication() {
+        resetReviewQueue()
         demoAccounts = []
         demoFriends = []
         isDemoMode = false
@@ -233,6 +273,7 @@ final class AppSession {
     }
 
     func signOut() {
+        resetReviewQueue()
         demoAccounts = []
         demoFriends = []
         KeychainStore.delete("sessionToken")

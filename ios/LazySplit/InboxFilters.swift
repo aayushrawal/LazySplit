@@ -115,9 +115,10 @@ struct InboxFilters: Equatable {
             let day = Calendar.current.startOfDay(for: transaction.date)
             if day < Calendar.current.startOfDay(for: startDate) || day > Calendar.current.startOfDay(for: endDate) { return false }
         }
+        guard !search.isEmpty else { return true }
         let text = [transaction.merchant, transaction.originalDescription, transaction.locationLabel,
                     TransactionClassification.category(for: transaction).name, transaction.categoryDetail ?? ""].joined(separator: " ")
-        return search.isEmpty || text.localizedStandardContains(search)
+        return text.localizedStandardContains(search)
     }
 
     func ordered(_ records: [TransactionRecord]) -> [TransactionRecord] {

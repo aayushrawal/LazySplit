@@ -28,11 +28,12 @@ actor APIClient {
         baseURL = raw.flatMap(URL.init(string:)) ?? Self.defaultBaseURL
     }
 
-    func request<T: Decodable>(_ path: String, method: String = "GET", body: Encodable? = nil, idempotencyKey: String? = nil) async throws -> T {
+    func request<T: Decodable>(_ path: String, method: String = "GET", body: Encodable? = nil, idempotencyKey: String? = nil, sessionToken: String? = nil) async throws -> T {
         guard let url = URL(string: path, relativeTo: baseURL)?.absoluteURL else { throw APIError.invalidResponse }
         var request = URLRequest(url: url)
         request.httpMethod = method
-        if let token = KeychainStore.read("sessionToken") { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        let token = sessionToken ?? KeychainStore.read("sessionToken")
+        if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         if let idempotencyKey { request.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key") }
         if let body {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -45,7 +46,7 @@ actor APIClient {
             // Reinstalling an app does not necessarily remove its Keychain items. If the
             // server-side session has expired, stop treating that stale token as a valid
             // login and let the UI present authentication again.
-            if http.statusCode == 401, !path.hasPrefix("/v1/auth/") {
+            if http.statusCode == 401, !path.hasPrefix("/v1/auth/"), KeychainStore.read("sessionToken") == token {
                 KeychainStore.delete("sessionToken")
                 NotificationCenter.default.post(name: .lazySplitSessionExpired, object: message)
             }
@@ -192,9 +193,9 @@ actor APIClient {
         let _: EmptyResponse = try await request("/v1/transactions/\(id.uuidString)/review", method: "PATCH", body: ["state": state.rawValue])
     }
 
-    func setReviews(_ updates: [ReviewUpdate]) async throws {
+    func setReviews(_ updates: [ReviewUpdate], sessionToken: String? = nil) async throws {
         guard !updates.isEmpty else { return }
-        let _: ReviewBatchResponse = try await request("/v1/transactions/reviews", method: "PATCH", body: ReviewBatchBody(updates: updates))
+        let _: ReviewBatchResponse = try await request("/v1/transactions/reviews", method: "PATCH", body: ReviewBatchBody(updates: updates), sessionToken: sessionToken)
     }
 
     func importTransactions(_ values: [ImportedTransaction], idempotencyKey: String) async throws -> ImportResponse {

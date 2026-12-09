@@ -5,6 +5,26 @@ import PDFKit
 @testable import LazySplit
 
 final class CSVImporterTests: XCTestCase {
+    @MainActor func testReviewUpdatesImmediatelyAndCanBeUndoneWithoutAForcedSave() throws {
+        let container = try ModelContainer(for: TransactionRecord.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let context = container.mainContext
+        context.autosaveEnabled = false
+        let session = AppSession()
+        session.isDemoMode = true
+        let charge = TransactionRecord(source: .csv, accountName: "Test", merchant: "Cafe", date: .now, amountMinor: 1250)
+        let pending = TransactionRecord(source: .csv, accountName: "Test", merchant: "Pending", date: .now, amountMinor: 900, state: .pending)
+        context.insert(charge)
+        context.insert(pending)
+        try context.save()
+
+        session.classify([(charge, .personal), (pending, .sharedDraft)], in: context)
+        XCTAssertEqual(charge.state, .personal)
+        XCTAssertEqual(pending.state, .pending)
+        XCTAssertTrue(context.hasChanges, "The review should not synchronously save the context.")
+        session.classify(charge, as: .needsReview, in: context)
+        XCTAssertEqual(charge.state, .needsReview)
+    }
+
     func testTransactionPaginationOnlyBoundsIncrementalSyncs() throws {
         let cursor = try XCTUnwrap(UUID(uuidString: "ABCB46F5-468D-4B68-AB77-A2F22E5236E2"))
         let start = Date(timeIntervalSince1970: 1_700_000_000)

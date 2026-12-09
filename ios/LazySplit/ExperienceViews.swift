@@ -3,7 +3,7 @@ import SwiftUI
 import UIKit
 
 private struct FocusReviewUndoEntry {
-    let transactionID: UUID
+    let transaction: TransactionRecord
     let previousState: ReviewState
 }
 
@@ -130,9 +130,9 @@ struct FocusReviewView: View {
     @State private var randomizedID: UUID?
     @State private var undoHistory = [FocusReviewUndoEntry]()
 
-    private var remaining: [TransactionRecord] {
-        transactions.filter { $0.state == .needsReview && !$0.isCredit && !$0.isRemovedFromSource }.sorted { $0.date > $1.date }
-    }
+    @State private var remaining: [TransactionRecord] = []
+    @State private var isAdvancing = false
+    @State private var initialized = false
     private var currentTransaction: TransactionRecord? {
         if let randomizedID, let randomized = remaining.first(where: { $0.id == randomizedID }) { return randomized }
         return remaining.first(where: { !deferredIDs.contains($0.id) }) ?? remaining.first
@@ -151,19 +151,19 @@ struct FocusReviewView: View {
                                 Label("Undo", systemImage: "arrow.uturn.backward")
                             }
                             .font(.caption.weight(.semibold)).buttonStyle(.bordered)
-                            .disabled(undoHistory.isEmpty)
+                            .disabled(undoHistory.isEmpty || isAdvancing)
                             Button { randomize(excluding: transaction.id) } label: {
                                 Label("Random", systemImage: "dice.fill")
                             }
                             .font(.caption.weight(.semibold)).buttonStyle(.bordered)
-                            .disabled(remaining.count < 2)
+                            .disabled(remaining.count < 2 || isAdvancing)
                         }.padding(.horizontal, 4)
                         focusCard(transaction)
                             .offset(x: dragOffset.width, y: dragOffset.height * 0.15)
                             .rotationEffect(.degrees(Double(dragOffset.width / 24)))
                             .contentShape(.rect)
                             .onTapGesture {
-                                guard abs(dragOffset.width) < 12, abs(dragOffset.height) < 12 else { return }
+                                guard !isAdvancing, abs(dragOffset.width) < 12, abs(dragOffset.height) < 12 else { return }
                                 splitTransaction = transaction
                                 UISelectionFeedbackGenerator().selectionChanged()
                             }
@@ -174,7 +174,8 @@ struct FocusReviewView: View {
                                         .padding(12).background(.regularMaterial, in: .rect(cornerRadius: 12)).padding(18)
                                 }
                             }
-                            .gesture(DragGesture().onChanged { dragOffset = $0.translation }.onEnded { value in
+                            .gesture(DragGesture().onChanged { if !isAdvancing { dragOffset = $0.translation } }.onEnded { value in
+                                guard !isAdvancing else { return }
                                 if value.translation.width < -95 { classify(transaction, as: .personal) }
                                 else if value.translation.width > 95 { classify(transaction, as: .sharedDraft) }
                                 else { withAnimation(.spring) { dragOffset = .zero } }
@@ -194,7 +195,7 @@ struct FocusReviewView: View {
                                 VStack(spacing: 3) { Image(systemName: "person.2.fill"); Text("Split").font(.caption.weight(.semibold)) }
                                     .frame(maxWidth: .infinity).frame(height: 50)
                             }.buttonStyle(.borderedProminent).tint(.indigo)
-                        }
+                        }.disabled(isAdvancing)
                         Text("Swipe left for personal · right for shared")
                             .font(.caption).foregroundStyle(.secondary)
                     }.padding(18)
@@ -204,10 +205,21 @@ struct FocusReviewView: View {
             }
             .navigationTitle("Focus review").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } } }
-            .sheet(item: $splitTransaction) { transaction in
+            .onAppear {
+                guard !initialized else { return }
+                initialized = true
+                remaining = transactions.filter(Self.isReviewable).sorted { $0.date > $1.date }
+            }
+            .sheet(item: $splitTransaction, onDismiss: {
+                remaining.removeAll { !Self.isReviewable($0) }
+            }) { transaction in
                 NavigationStack { SplitEditorView(transaction: transaction) }
             }
         }
+    }
+
+    private static func isReviewable(_ record: TransactionRecord) -> Bool {
+        !record.isDeleted && record.state == .needsReview && !record.isCredit && !record.isRemovedFromSource
     }
 
     private func focusCard(_ transaction: TransactionRecord) -> some View {
@@ -245,19 +257,22 @@ struct FocusReviewView: View {
     }
 
     private func classify(_ transaction: TransactionRecord, as state: ReviewState) {
+        guard !isAdvancing, Self.isReviewable(transaction) else { return }
+        isAdvancing = true
         let previousState = transaction.state
         let direction: CGFloat = state == .personal ? -480 : 480
         withAnimation(.easeIn(duration: 0.18)) { dragOffset.width = direction }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-            undoHistory.append(FocusReviewUndoEntry(transactionID: transaction.id, previousState: previousState))
-            transaction.state = state
-            transaction.reviewNeedsSync = !session.isDemoMode
-            try? modelContext.save()
-            session.scheduleReviewPersistence(in: modelContext)
+            if Self.isReviewable(transaction) {
+                undoHistory.append(FocusReviewUndoEntry(transaction: transaction, previousState: previousState))
+                session.classify(transaction, as: state, in: modelContext)
+            }
+            remaining.removeAll { $0.id == transaction.id }
             deferredIDs.remove(transaction.id)
             randomizedID = nil
             dragOffset = .zero
+            isAdvancing = false
         }
     }
 
@@ -277,15 +292,17 @@ struct FocusReviewView: View {
     }
 
     private func undoLastReview() {
-        guard let entry = undoHistory.popLast(),
-              let transaction = transactions.first(where: { $0.id == entry.transactionID }) else { return }
-        transaction.state = entry.previousState
-        transaction.reviewNeedsSync = !session.isDemoMode
+        guard !isAdvancing, let entry = undoHistory.popLast() else { return }
+        let transaction = entry.transaction
+        guard !transaction.isDeleted, transaction.canClassify, !transaction.isRemovedFromSource else { return }
+        session.classify(transaction, as: entry.previousState, in: modelContext)
+        if !remaining.contains(where: { $0.id == transaction.id }) {
+            let position = remaining.firstIndex { $0.date < transaction.date } ?? remaining.endIndex
+            remaining.insert(transaction, at: position)
+        }
         deferredIDs.remove(transaction.id)
         randomizedID = transaction.id
         dragOffset = .zero
-        try? modelContext.save()
-        session.scheduleReviewPersistence(in: modelContext)
         UINotificationFeedbackGenerator().notificationOccurred(.success)
     }
 

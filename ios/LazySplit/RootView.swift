@@ -191,7 +191,7 @@ struct InboxView: View {
     @State private var search = ""
     @State private var debouncedSearch = ""
     @State private var selected = Set<UUID>()
-    @State private var undoActions: [(UUID, ReviewState)] = []
+    @State private var undoActions: [(TransactionRecord, ReviewState)] = []
     @State private var lastAction = ""
     @State private var collapsedGroups = Set<String>()
     @AppStorage("inbox.historyGrouping") private var historyGrouping: InboxGrouping = .month
@@ -371,8 +371,8 @@ struct InboxView: View {
         .onChange(of: filters) { _, _ in collapsedGroups.removeAll(); didInitializeGroups = false; newExpanded = true; newDisplayLimit = 100; selected.removeAll() }
         .onChange(of: quickFilter) { _, _ in collapsedGroups.removeAll(); didInitializeGroups = false; selected.removeAll() }
         .onChange(of: historyGrouping) { _, _ in collapsedGroups.removeAll(); didInitializeGroups = false; selected.removeAll() }
-        .onChange(of: "\(arrivals.count):\(arrivals.first?.id.uuidString ?? "none")") { old, new in
-            if old != new { newExpanded = true; newDisplayLimit = 100 }
+        .onChange(of: arrivals.count) { old, new in
+            if new > old { newExpanded = true; newDisplayLimit = 100 }
         }
         .onChange(of: groups.map(\.id), initial: true) { _, ids in
             guard !didInitializeGroups else { return }
@@ -491,12 +491,8 @@ struct InboxView: View {
         apply([transaction], state: state)
     }
     private func undo() {
-        for (id, state) in undoActions {
-            if let transaction = allTransactions.first(where: { $0.id == id }), transaction.canClassify {
-                transaction.state = state; transaction.reviewNeedsSync = !session.isDemoMode
-            }
-        }
-        undoActions = []; persistReviews()
+        session.classify(undoActions, in: modelContext)
+        undoActions = []
     }
     private func bulkSet(_ state: ReviewState) {
         // Selection is cleared whenever filters/grouping change, so selected IDs
@@ -508,13 +504,9 @@ struct InboxView: View {
     private func apply(_ records: [TransactionRecord], state: ReviewState) {
         let editable = records.filter { $0.canClassify && $0.state != state }
         guard !editable.isEmpty else { return }
-        undoActions = editable.map { ($0.id, $0.state) }
-        editable.forEach { $0.state = state; $0.reviewNeedsSync = !session.isDemoMode }
+        undoActions = editable.map { ($0, $0.state) }
+        session.classify(editable.map { ($0, state) }, in: modelContext)
         lastAction = "\(editable.count) marked \(state.title.lowercased())"
-        persistReviews()
-    }
-    private func persistReviews() {
-        session.scheduleReviewPersistence(in: modelContext)
     }
 }
 
@@ -606,10 +598,7 @@ struct SplitEditorView: View {
             Section {
                 if transaction.canClassify {
                     Button(transaction.state == .personal ? "Return to splitting review" : "Mark as personal — exclude from splitting") {
-                        transaction.state = transaction.state == .personal ? .needsReview : .personal
-                        transaction.reviewNeedsSync = !session.isDemoMode
-                        do { try modelContext.save(); Task { await session.syncReviewDecisions(in: modelContext) } }
-                        catch { session.reviewSyncError = error.localizedDescription }
+                        session.classify(transaction, as: transaction.state == .personal ? .needsReview : .personal, in: modelContext)
                     }
                 }
                 if transaction.state == .personal { Text("Personal transaction. It cannot be approved or published unless you return it to review.") }
