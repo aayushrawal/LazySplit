@@ -116,6 +116,7 @@ struct InboxFilters: Equatable {
             if day < Calendar.current.startOfDay(for: startDate) || day > Calendar.current.startOfDay(for: endDate) { return false }
         }
         guard !search.isEmpty else { return true }
+        if transaction.customDescription?.localizedStandardContains(search) == true { return true }
         let text = [transaction.merchant, transaction.originalDescription, transaction.locationLabel,
                     TransactionClassification.category(for: transaction).name, transaction.categoryDetail ?? ""].joined(separator: " ")
         return text.localizedStandardContains(search)

@@ -551,7 +551,23 @@ struct SplitEditorView: View {
     @State private var parts = [Int: Int]()
     @State private var selfParts = 1
     @State private var splitMode = SplitMode.equal
-    @State private var isLoading = false
+    @State private var descriptionText: String
+    @State private var totalText = ""
+    @State private var saveError: String?
+
+    private var customDescription: String? { ExpenseDescription.customTitle(descriptionText) }
+    private var descriptionIsValid: Bool { (customDescription?.utf16.count ?? 0) <= ExpenseDescription.maxTitleLength }
+    private var postedDescription: String { ExpenseDescription.posted(customDescription ?? transaction.merchant, date: transaction.date) }
+    private var splitTotal: Int? {
+        if totalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return transaction.amountMinor > 0 ? transaction.amountMinor : nil
+        }
+        return parseAmount(totalText)
+    }
+
+    private func parseAmount(_ text: String) -> Int? {
+        SplitCalculator.exactMinor(text, decimalSeparator: Locale.current.decimalSeparator ?? ".")
+    }
 
     private var splitPeople: [SplitwiseFriend] {
         guard let group = splitwiseGroups.first(where: { $0.id == splitwiseGroupID }) else { return friends }
@@ -563,23 +579,30 @@ struct SplitEditorView: View {
 
     init(transaction: TransactionRecord, initialMode: SplitMode = .equal, initialSelected: Set<Int> = []) {
         self.transaction = transaction
+        _descriptionText = State(initialValue: transaction.customDescription ?? "")
         _splitMode = State(initialValue: initialMode)
         _selected = State(initialValue: initialSelected)
         _parts = State(initialValue: Dictionary(uniqueKeysWithValues: initialSelected.map { ($0, 1) }))
     }
 
     private var amountIsValid: Bool {
+        guard let total = splitTotal else { return false }
         guard splitMode == .exact else { return true }
-        let values = selected.compactMap { SplitCalculator.exactMinor(exactAmounts[$0] ?? "") }
-        return values.count == selected.count && values.reduce(0, +) <= transaction.amountMinor
+        var remaining = total
+        for id in selected {
+            guard let value = parseAmount(exactAmounts[id] ?? ""), value <= remaining else { return false }
+            remaining -= value
+        }
+        return true
     }
     private var calculated: (friends: [Int: Int], selfAmount: Int) {
+        guard let total = splitTotal, amountIsValid else { return ([:], 0) }
         switch splitMode {
-        case .equal: return SplitCalculator.equal(totalMinor: transaction.amountMinor, friendIDs: selected.sorted())
-        case .parts: return SplitCalculator.weighted(totalMinor: transaction.amountMinor, friendParts: selected.sorted().map { ($0, parts[$0] ?? 1) }, selfParts: selfParts)
+        case .equal: return SplitCalculator.equal(totalMinor: total, friendIDs: selected.sorted())
+        case .parts: return SplitCalculator.weighted(totalMinor: total, friendParts: selected.sorted().map { ($0, parts[$0] ?? 1) }, selfParts: selfParts)
         case .exact:
-            let amounts = Dictionary(uniqueKeysWithValues: selected.map { ($0, SplitCalculator.exactMinor(exactAmounts[$0] ?? "") ?? 0) })
-            return (amounts, transaction.amountMinor - amounts.values.reduce(0, +))
+            let amounts = Dictionary(uniqueKeysWithValues: selected.map { ($0, parseAmount(exactAmounts[$0] ?? "") ?? 0) })
+            return (amounts, total - amounts.values.reduce(0, +))
         }
     }
 
@@ -587,14 +610,39 @@ struct SplitEditorView: View {
         Form {
             Section {
                 LabeledContent("Merchant", value: transaction.merchant)
-                LabeledContent("Total") { Text(transaction.amount, format: .currency(code: transaction.currencyCode)).fontWeight(.semibold) }
-                LabeledContent("Date", value: transaction.date.formatted(date: .long, time: .omitted))
+                LabeledContent("Original charge") { Text(transaction.amount, format: .currency(code: transaction.currencyCode)).fontWeight(.semibold) }
+                LabeledContent("Date", value: transaction.date.formatted(InboxMonth.dayFormat.year()))
                 LabeledContent("Category", value: TransactionClassification.category(for: transaction).name)
                 if TransactionClassification.category(for: transaction).inferred { Text("Suggested from the merchant name.").font(.caption).foregroundStyle(.secondary) }
                 if let detail = transaction.categoryDetail { LabeledContent("Detail", value: TransactionClassification.title(detail)) }
                 LabeledContent("Location", value: transaction.locationLabel)
                 LabeledContent("Channel", value: transaction.paymentChannel ?? "Unknown")
             }
+            Section("Description") {
+                TextField("Description", text: $descriptionText, prompt: Text(transaction.merchant))
+                if !descriptionIsValid { Text("Shorten the description to leave room for the date.").foregroundStyle(.red) }
+                if customDescription != transaction.customDescription {
+                    Button("Save description") { saveDescription() }.disabled(!descriptionIsValid)
+                }
+                LabeledContent("Splitwise preview", value: postedDescription)
+            }
+            if transaction.canSplit {
+                Section("Split total") {
+                    LabeledContent("Amount to split") {
+                        TextField("Full charge", text: $totalText)
+                            .keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+                            .accessibilityLabel("Amount to split in \(transaction.currencyCode)")
+                    }
+                    if splitTotal == nil { Text("Enter a positive amount with up to two decimal places.").foregroundStyle(.red) }
+                    else if let splitTotal, splitTotal > transaction.amountMinor {
+                        Text("This split is larger than the original charge.").foregroundStyle(.orange)
+                    }
+                    if !totalText.isEmpty { Button("Use original charge") { totalText = "" } }
+                    Text("Leave blank to split the full charge. This does not change the bank transaction.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if let saveError { Text(saveError).foregroundStyle(.red) }
             Section {
                 if transaction.canClassify {
                     Button(transaction.state == .personal ? "Return to splitting review" : "Mark as personal — exclude from splitting") {
@@ -653,7 +701,7 @@ struct SplitEditorView: View {
                     }
                 }
             } header: { Text("Who shared it?") } footer: {
-                if splitMode == .exact && !amountIsValid { Text("Enter a positive amount for each person. Together they cannot exceed the purchase total.").foregroundStyle(.red) }
+                if splitMode == .exact && splitTotal != nil && !amountIsValid { Text("Enter a positive amount for each person. Together they cannot exceed the split total.").foregroundStyle(.red) }
                 if !selected.isEmpty && amountIsValid { Text("You pay \(Decimal(calculated.selfAmount) / 100, format: .currency(code: transaction.currencyCode)).") }
             }
             if splitwiseGroupID == nil && !groups.isEmpty {
@@ -673,7 +721,7 @@ struct SplitEditorView: View {
             }
             Section {
                 Button("Approve and add to outbox") { approve() }
-                    .frame(maxWidth: .infinity).disabled(selected.isEmpty || !amountIsValid || !transaction.canSplit)
+                    .frame(maxWidth: .infinity).disabled(selected.isEmpty || !amountIsValid || !descriptionIsValid || !transaction.canSplit)
             }
         }
         .navigationTitle("Split expense").navigationBarTitleDisplayMode(.inline)
@@ -707,17 +755,40 @@ struct SplitEditorView: View {
               let data = rule.participantIDsJSON.data(using: .utf8), let ids = try? JSONDecoder().decode([Int].self, from: data) else { return }
         selected = Set(ids)
     }
+    private func saveDescription() {
+        guard descriptionIsValid else { return }
+        let previous = transaction.customDescription
+        transaction.customDescription = customDescription
+        do {
+            try modelContext.save()
+            saveError = nil
+        } catch {
+            transaction.customDescription = previous
+            saveError = "Could not save your description."
+        }
+    }
     private func approve() {
-        guard transaction.canSplit, !selected.isEmpty, amountIsValid,
+        guard transaction.canSplit, !selected.isEmpty, amountIsValid, descriptionIsValid, let splitTotal,
               selected.isSubset(of: Set(splitPeople.map(\.id))) else { return }
         let ids = selected.sorted()
-        let owed = ids.map { calculated.friends[$0] ?? 0 }
+        let shares = calculated.friends
+        let owed = ids.map { shares[$0] ?? 0 }
         let people = splitPeople
         let participants = zip(ids, owed).map { id, amount in SplitParticipant(splitwiseUserID: id, displayName: people.first(where: { $0.id == id })?.displayName ?? "Friend", owedMinor: amount) }
-        let draft = SplitDraft(transactionID: transaction.id, splitwiseGroupID: splitwiseGroupID, splitKind: splitMode.rawValue, participants: participants)
-        modelContext.insert(draft); modelContext.insert(ExportAttempt(draftID: draft.id)); transaction.state = .queued
+        let draft = SplitDraft(transactionID: transaction.id, splitwiseGroupID: splitwiseGroupID, splitKind: splitMode.rawValue,
+                               participants: participants, expenseDescription: postedDescription, expenseAmountMinor: splitTotal, expenseDate: transaction.date)
+        let attempt = ExportAttempt(draftID: draft.id)
+        let oldState = transaction.stateRaw, oldDate = transaction.updatedAt, oldDescription = transaction.customDescription
+        modelContext.insert(draft); modelContext.insert(attempt); transaction.state = .queued
+        transaction.customDescription = customDescription
+        do { try modelContext.save(); saveError = nil }
+        catch {
+            modelContext.delete(attempt); modelContext.delete(draft)
+            transaction.stateRaw = oldState; transaction.updatedAt = oldDate; transaction.customDescription = oldDescription
+            saveError = "Could not add the split to your outbox."
+            return
+        }
         if let existing = rules.first(where: { $0.normalizedMerchant == TransactionFingerprint.normalize(transaction.merchant) }) { existing.confirmations += 1; existing.updatedAt = .now }
         else { modelContext.insert(SuggestionRule(merchant: transaction.merchant, participantIDs: ids, participantNames: participants.map(\.displayName), splitKind: draft.splitKind)) }
-        try? modelContext.save()
     }
 }

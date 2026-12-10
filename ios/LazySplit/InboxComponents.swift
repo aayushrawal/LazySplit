@@ -286,7 +286,7 @@ struct TransactionRow: View {
     }
 
     private var merchant: some View {
-        Text(transaction.merchant).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+        Text(transaction.displayDescription).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
             .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
     }
     private var amount: some View {

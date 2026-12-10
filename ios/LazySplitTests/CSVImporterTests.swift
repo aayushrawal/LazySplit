@@ -5,6 +5,31 @@ import PDFKit
 @testable import LazySplit
 
 final class CSVImporterTests: XCTestCase {
+    @MainActor func testDraftPublishesApprovedDescriptionDateAndCustomTotal() throws {
+        let date = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-09T00:00:00Z"))
+        let record = TransactionRecord(source: .csv, accountName: "Test", merchant: "Cafe", date: date, amountMinor: 10000)
+        record.customDescription = "Dinner with friends"
+        let total = try XCTUnwrap(SplitCalculator.exactMinor("60,00", decimalSeparator: ","))
+        let shares = SplitCalculator.equal(totalMinor: total, friendIDs: [42])
+        let draft = SplitDraft(transactionID: record.id,
+            participants: [SplitParticipant(splitwiseUserID: 42, displayName: "Test friend", owedMinor: try XCTUnwrap(shares.friends[42]))],
+            expenseDescription: ExpenseDescription.posted(record.displayDescription, date: date), expenseAmountMinor: total, expenseDate: date)
+        record.customDescription = "A later edit"
+        record.date = date.addingTimeInterval(86400)
+        let payload = draft.payload(for: record)
+        XCTAssertEqual(payload.merchant, "Dinner with friends · 2026-12-09")
+        XCTAssertEqual(payload.date, date)
+        XCTAssertEqual(payload.amountMinor, 6000)
+        XCTAssertEqual(payload.participants.first?.owedMinor, 3000)
+        XCTAssertEqual(record.amountMinor, 10000)
+        XCTAssertEqual(record.merchant, "Cafe")
+        XCTAssertEqual(SplitDraft(transactionID: record.id).payload(for: record).merchant, "Cafe · 2026-12-10")
+        XCTAssertNil(SplitCalculator.exactMinor("99999999999999999"))
+        let long = ExpenseDescription.posted(String(repeating: "🙂", count: 180), date: date)
+        XCTAssertLessThanOrEqual(long.utf16.count, 255)
+        XCTAssertTrue(long.hasSuffix(" · 2026-12-09"))
+    }
+
     @MainActor func testReviewUpdatesImmediatelyAndCanBeUndoneWithoutAForcedSave() throws {
         let container = try ModelContainer(for: TransactionRecord.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
         let context = container.mainContext

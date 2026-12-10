@@ -386,11 +386,17 @@ struct OutboxView: View {
             if visibleAttempts.isEmpty { ContentUnavailableView("Outbox is empty", systemImage: "paperplane", description: Text("Approved splits appear here before publishing.")) }
             ForEach(visibleAttempts) { attempt in
                 let transaction = transaction(for: attempt)
+                let draft = drafts.first(where: { $0.id == attempt.draftID })
                 HStack {
                     Image(systemName: symbol(attempt.status)).foregroundStyle(color(attempt.status))
-                    VStack(alignment: .leading) { Text(transaction?.merchant ?? "Expense"); Text(attempt.status.capitalized).font(.caption).foregroundStyle(.secondary) }
+                    VStack(alignment: .leading) {
+                        Text(draft?.expenseDescription ?? transaction?.merchant ?? "Expense")
+                        Text(attempt.status.capitalized).font(.caption).foregroundStyle(.secondary)
+                    }
                     Spacer()
-                    if let transaction { Text(transaction.amount, format: .currency(code: transaction.currencyCode)).monospacedDigit() }
+                    if let transaction {
+                        Text(Decimal(draft?.expenseAmountMinor ?? transaction.amountMinor) / 100, format: .currency(code: transaction.currencyCode)).monospacedDigit()
+                    }
                 }
             }
         }
@@ -412,8 +418,9 @@ struct OutboxView: View {
         await session.syncReviewDecisions(in: modelContext)
         for attempt in visibleAttempts.filter({ $0.status == "queued" || $0.status == "failed" }) {
             guard let draft = drafts.first(where: { $0.id == attempt.draftID }), let transaction = visibleTransactions.first(where: { $0.id == draft.transactionID }) else { continue }
-            guard transaction.state != .personal, transaction.state != .pending, !transaction.isCredit, !transaction.reviewNeedsSync else { continue }
-            let body = PublishBody(draftID: draft.id, transactionID: transaction.id, merchant: transaction.merchant, date: transaction.date, amountMinor: transaction.amountMinor, currencyCode: transaction.currencyCode, groupID: draft.splitwiseGroupID, participants: draft.participants.map { PublishParticipant(userID: $0.splitwiseUserID, owedMinor: $0.owedMinor, paidMinor: $0.paidMinor) })
+            guard transaction.state != .personal, transaction.state != .pending, !transaction.isCredit,
+                  !transaction.reviewNeedsSync, !transaction.isRemovedFromSource else { continue }
+            let body = draft.payload(for: transaction)
             attempt.status = "publishing"; try? modelContext.save()
             do {
                 attempt.splitwiseExpenseID = try await session.api.publish(body)

@@ -27,10 +27,12 @@ enum SplitMode: String, CaseIterable, Identifiable {
 }
 
 enum SplitCalculator {
-    static func exactMinor(_ value: String) -> Int? {
-        let trimmed = value.trimmingCharacters(in: .whitespaces)
+    static func exactMinor(_ value: String, decimalSeparator: String = ".") -> Int? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: decimalSeparator, with: ".")
         guard trimmed.range(of: "^[0-9]+(?:\\.[0-9]{1,2})?$", options: .regularExpression) != nil,
-              let decimal = Decimal(string: trimmed, locale: Locale(identifier: "en_US_POSIX")), decimal > 0 else { return nil }
+              let decimal = Decimal(string: trimmed, locale: Locale(identifier: "en_US_POSIX")),
+              decimal > 0, decimal * 100 <= Decimal(Int32.max) else { return nil }
         return NSDecimalNumber(decimal: decimal * 100).intValue
     }
 
@@ -56,6 +58,28 @@ enum SplitCalculator {
     }
 }
 
+enum ExpenseDescription {
+    static let maxTitleLength = 242 // Reserve the UTF-16 units needed for " · YYYY-MM-DD".
+
+    static func customTitle(_ input: String) -> String? {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func posted(_ title: String, date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withFullDate]
+        formatter.timeZone = .gmt
+        let suffix = " · \(formatter.string(from: date))"
+        var length = suffix.utf16.count
+        let prefix = title.prefix { character in
+            length += String(character).utf16.count
+            return length <= 255
+        }
+        return (prefix.isEmpty ? "Expense" : String(prefix)) + suffix
+    }
+}
+
 @Model
 final class TransactionRecord {
     @Attribute(.unique) var id: UUID
@@ -66,6 +90,7 @@ final class TransactionRecord {
     var accountID: UUID?
     var merchant: String
     var originalDescription: String
+    var customDescription: String?
     var date: Date
     var amountMinor: Int
     var currencyCode: String
@@ -93,7 +118,8 @@ final class TransactionRecord {
     }
 
     var canClassify: Bool { [.needsReview, .sharedDraft, .personal].contains(state) }
-    var canSplit: Bool { !isCredit && [.needsReview, .sharedDraft].contains(state) }
+    var canSplit: Bool { !isCredit && !isRemovedFromSource && [.needsReview, .sharedDraft].contains(state) }
+    var displayDescription: String { customDescription ?? merchant }
     var locationLabel: String {
         let parts = [city, region, country].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         return parts.isEmpty ? "Unknown location" : parts.joined(separator: ", ")
@@ -140,11 +166,26 @@ final class SplitDraft {
     var splitKind: String
     var createdAt: Date
     var approvedAt: Date?
+    var expenseDescription: String?
+    var expenseAmountMinor: Int?
+    var expenseDate: Date?
     @Relationship(deleteRule: .cascade, inverse: \SplitParticipant.draft) var participants: [SplitParticipant]
 
-    init(transactionID: UUID, splitwiseGroupID: Int? = nil, splitKind: String = "equal", participants: [SplitParticipant] = []) {
+    init(transactionID: UUID, splitwiseGroupID: Int? = nil, splitKind: String = "equal", participants: [SplitParticipant] = [], expenseDescription: String? = nil, expenseAmountMinor: Int? = nil, expenseDate: Date? = nil) {
         id = UUID(); self.transactionID = transactionID; self.splitwiseGroupID = splitwiseGroupID
         self.splitKind = splitKind; self.createdAt = .now; self.participants = participants
+        self.expenseDescription = expenseDescription
+        self.expenseAmountMinor = expenseAmountMinor
+        self.expenseDate = expenseDate
+    }
+
+    func payload(for transaction: TransactionRecord) -> PublishBody {
+        let date = expenseDate ?? transaction.date
+        return PublishBody(draftID: id, transactionID: transaction.id,
+            merchant: expenseDescription ?? ExpenseDescription.posted(transaction.merchant, date: date),
+            date: date, amountMinor: expenseAmountMinor ?? transaction.amountMinor,
+            currencyCode: transaction.currencyCode, groupID: splitwiseGroupID,
+            participants: participants.map { PublishParticipant(userID: $0.splitwiseUserID, owedMinor: $0.owedMinor, paidMinor: $0.paidMinor) })
     }
 }
 

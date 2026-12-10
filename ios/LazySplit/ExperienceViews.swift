@@ -231,7 +231,7 @@ struct FocusReviewView: View {
                 Text(transaction.date.formatted(date: .abbreviated, time: .omitted)).font(.subheadline).foregroundStyle(.secondary)
             }
             VStack(alignment: .leading, spacing: 8) {
-                Text(transaction.merchant).font(.title2.bold()).lineLimit(2)
+                Text(transaction.displayDescription).font(.title2.bold()).lineLimit(2)
                 Text(transaction.amount, format: .currency(code: transaction.currencyCode))
                     .font(.system(.largeTitle, design: .rounded, weight: .bold)).monospacedDigit()
             }
