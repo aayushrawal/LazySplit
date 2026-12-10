@@ -363,6 +363,14 @@ struct AccountCoverageMonth: Identifiable {
     var background: Color { foreground.opacity(isMissing ? 0.07 : 0.12) }
 }
 
+enum OutboxPublishing {
+    static func isEligible(status: String, transaction: TransactionRecord) -> Bool {
+        (status == "queued" || status == "failed") &&
+        transaction.state != .personal && transaction.state != .pending && transaction.state != .published &&
+        !transaction.isCredit && !transaction.isRemovedFromSource
+    }
+}
+
 struct OutboxView: View {
     @SwiftUI.Environment(\.modelContext) private var modelContext
     @SwiftUI.Environment(AppSession.self) private var session
@@ -370,66 +378,155 @@ struct OutboxView: View {
     @Query private var drafts: [SplitDraft]
     @Query private var transactions: [TransactionRecord]
     @State private var publishing = false
+    @State private var selecting = false
+    @State private var selected = Set<UUID>()
+    @State private var confirmation: PublishSelection?
+    @State private var resultMessage: String?
 
-    private var visibleTransactions: [TransactionRecord] {
-        transactions.filter { DemoData.shouldDisplay($0, inDemoMode: session.isDemoMode) }
+    private struct PublishSelection: Identifiable {
+        let id = UUID()
+        let attemptIDs: Set<UUID>
+        let description: String
     }
-    private var visibleAttempts: [ExportAttempt] {
-        attempts.filter { attempt in
-            guard let transaction = transaction(for: attempt) else { return false }
-            return transaction.state != .personal && !transaction.isCredit
+
+    private struct Row: Identifiable {
+        let attempt: ExportAttempt
+        let draft: SplitDraft
+        let transaction: TransactionRecord
+        var id: UUID { attempt.id }
+        var title: String { draft.expenseDescription ?? transaction.displayDescription }
+        var eligible: Bool { OutboxPublishing.isEligible(status: attempt.status, transaction: transaction) }
+    }
+
+    private var rows: [Row] {
+        let byTransaction = Dictionary(uniqueKeysWithValues: transactions
+            .filter { DemoData.shouldDisplay($0, inDemoMode: session.isDemoMode) }
+            .map { ($0.id, $0) })
+        let byDraft = Dictionary(uniqueKeysWithValues: drafts.map { ($0.id, $0) })
+        return attempts.compactMap { attempt in
+            guard let draft = byDraft[attempt.draftID], let transaction = byTransaction[draft.transactionID],
+                  transaction.state != .personal, !transaction.isCredit else { return nil }
+            return Row(attempt: attempt, draft: draft, transaction: transaction)
         }
     }
 
     var body: some View {
+        let visible = rows
+        let eligible = visible.filter(\.eligible)
         List {
-            if visibleAttempts.isEmpty { ContentUnavailableView("Outbox is empty", systemImage: "paperplane", description: Text("Approved splits appear here before publishing.")) }
-            ForEach(visibleAttempts) { attempt in
-                let transaction = transaction(for: attempt)
-                let draft = drafts.first(where: { $0.id == attempt.draftID })
-                HStack {
-                    Image(systemName: symbol(attempt.status)).foregroundStyle(color(attempt.status))
-                    VStack(alignment: .leading) {
-                        Text(draft?.expenseDescription ?? transaction?.merchant ?? "Expense")
-                        Text(attempt.status.capitalized).font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if let transaction {
-                        Text(Decimal(draft?.expenseAmountMinor ?? transaction.amountMinor) / 100, format: .currency(code: transaction.currencyCode)).monospacedDigit()
+            if session.isDemoMode { Text("Publishing to Splitwise is unavailable in demo mode.").foregroundStyle(.secondary) }
+            if let resultMessage { Text(resultMessage).font(.subheadline) }
+            if visible.isEmpty { ContentUnavailableView("Outbox is empty", systemImage: "paperplane", description: Text("Approved splits appear here before publishing.")) }
+            ForEach(visible) { row in
+                if selecting && row.eligible {
+                    Button { toggle(row.id) } label: {
+                        HStack {
+                            Image(systemName: selected.contains(row.id) ? "checkmark.circle.fill" : "circle").foregroundStyle(.indigo)
+                            expenseLabel(row)
+                        }
+                    }.buttonStyle(.plain)
+                     .accessibilityAddTraits(selected.contains(row.id) ? .isSelected : [])
+                } else {
+                    HStack {
+                        expenseLabel(row)
+                        if row.eligible && !selecting {
+                            Button(row.attempt.status == "failed" ? "Retry" : "Publish") { confirm([row]) }
+                                .buttonStyle(.bordered)
+                                .accessibilityLabel("Publish \(row.title) to Splitwise")
+                        }
                     }
                 }
             }
         }
-        .navigationTitle("Activity")
+        .disabled(publishing || session.isDemoMode)
+        .navigationTitle("Outbox")
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("Publish all") { Task { await publishAll() } }.disabled(publishing || !visibleAttempts.contains(where: { $0.status == "queued" || $0.status == "failed" }))
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if selecting {
+                    Button("Cancel") { selecting = false; selected.removeAll() }.disabled(publishing)
+                } else if !eligible.isEmpty && !session.isDemoMode {
+                    Button("Select") { selecting = true }.disabled(publishing)
+                    Button("Publish all") { confirm(eligible) }.disabled(publishing)
+                }
             }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if selecting {
+                let chosen = eligible.filter { selected.contains($0.id) }
+                HStack {
+                    Text("\(chosen.count) selected").monospacedDigit()
+                    Spacer()
+                    Button("Publish selected") { confirm(chosen) }
+                        .buttonStyle(.borderedProminent).disabled(chosen.isEmpty || publishing)
+                }.padding().background(.regularMaterial)
+            }
+        }
+        .alert("Publish to Splitwise?", isPresented: Binding(
+            get: { confirmation != nil },
+            set: { if !$0 { confirmation = nil } }
+        ), presenting: confirmation) { selection in
+            Button("Cancel", role: .cancel) {}
+            Button("Publish") { Task { await publish(selection.attemptIDs) } }
+        } message: { selection in
+            Text(selection.description)
         }
         .overlay { if publishing { ProgressView("Publishing…").padding().background(.regularMaterial, in: .rect(cornerRadius: 14)) } }
     }
 
-    private func transaction(for attempt: ExportAttempt) -> TransactionRecord? {
-        guard let draft = drafts.first(where: { $0.id == attempt.draftID }) else { return nil }
-        return visibleTransactions.first { $0.id == draft.transactionID }
+    private func expenseLabel(_ row: Row) -> some View {
+        HStack {
+            Image(systemName: symbol(row.attempt.status)).foregroundStyle(color(row.attempt.status)).accessibilityHidden(true)
+            VStack(alignment: .leading) {
+                Text(row.title)
+                Text(row.attempt.status.capitalized).font(.caption).foregroundStyle(.secondary)
+                if row.attempt.status == "failed", let error = row.attempt.errorMessage {
+                    Text(error).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            Text(Decimal(row.draft.expenseAmountMinor ?? row.transaction.amountMinor) / 100,
+                 format: .currency(code: row.transaction.currencyCode)).monospacedDigit()
+        }
     }
-    private func publishAll() async {
+    private func toggle(_ id: UUID) {
+        if selected.remove(id) == nil { selected.insert(id) }
+    }
+    private func confirm(_ rows: [Row]) {
+        guard !rows.isEmpty else { return }
+        let names = rows.prefix(4).map(\.title).joined(separator: "\n")
+        let remainder = rows.count > 4 ? "\nAnd \(rows.count - 4) more." : ""
+        confirmation = PublishSelection(attemptIDs: Set(rows.map(\.id)),
+            description: "Only the \(rows.count == 1 ? "following expense will" : "\(rows.count) expenses listed here will") be sent:\n\n\(names)\(remainder)")
+    }
+    private func publish(_ ids: Set<UUID>) async {
+        guard !publishing, !session.isDemoMode, session.isAuthenticated,
+              let token = KeychainStore.read("sessionToken") else { return }
         publishing = true; defer { publishing = false }
+        resultMessage = nil
         await session.syncReviewDecisions(in: modelContext)
-        for attempt in visibleAttempts.filter({ $0.status == "queued" || $0.status == "failed" }) {
-            guard let draft = drafts.first(where: { $0.id == attempt.draftID }), let transaction = visibleTransactions.first(where: { $0.id == draft.transactionID }) else { continue }
-            guard transaction.state != .personal, transaction.state != .pending, !transaction.isCredit,
-                  !transaction.reviewNeedsSync, !transaction.isRemovedFromSource else { continue }
-            let body = draft.payload(for: transaction)
+        var sent = 0, failed = 0
+        for row in rows where ids.contains(row.id) {
+            guard session.isAuthenticated, !session.isDemoMode, KeychainStore.read("sessionToken") == token else { break }
+            guard row.eligible, !row.transaction.reviewNeedsSync else { continue }
+            let attempt = row.attempt, transaction = row.transaction
+            let body = row.draft.payload(for: transaction)
             attempt.status = "publishing"; try? modelContext.save()
             do {
-                attempt.splitwiseExpenseID = try await session.api.publish(body)
+                attempt.splitwiseExpenseID = try await session.api.publish(body, idempotencyKey: attempt.idempotencyKey, sessionToken: token)
                 attempt.status = "published"; attempt.errorMessage = nil; transaction.state = .published
+                sent += 1
             } catch {
                 attempt.status = "failed"; attempt.errorMessage = error.localizedDescription; transaction.state = .failed
+                failed += 1
             }
             attempt.attemptedAt = .now; try? modelContext.save()
         }
+        selected.removeAll(); selecting = false
+        let skipped = ids.count - sent - failed
+        var summary = ["Published \(sent) of \(ids.count)."]
+        if failed > 0 { summary.append("\(failed) failed; use Retry to try again.") }
+        if skipped > 0 { summary.append("\(skipped) not ready to publish; refresh and check their status.") }
+        resultMessage = summary.joined(separator: " ")
     }
     private func symbol(_ status: String) -> String { status == "published" ? "checkmark.circle.fill" : status == "failed" ? "exclamationmark.circle.fill" : status == "removed" ? "xmark.circle.fill" : "clock.fill" }
     private func color(_ status: String) -> Color { status == "published" ? .green : status == "failed" ? .red : status == "removed" ? .secondary : .orange }

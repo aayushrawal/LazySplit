@@ -5,6 +5,25 @@ import PDFKit
 @testable import LazySplit
 
 final class CSVImporterTests: XCTestCase {
+    @MainActor func testOutboxOnlyAllowsQueuedOrFailedEligibleExpenses() {
+        let charge = TransactionRecord(source: .csv, accountName: "Test", merchant: "Cafe", date: .now, amountMinor: 1000, state: .queued)
+        XCTAssertTrue(OutboxPublishing.isEligible(status: "queued", transaction: charge))
+        XCTAssertTrue(OutboxPublishing.isEligible(status: "failed", transaction: charge))
+        for status in ["published", "publishing", "removed"] {
+            XCTAssertFalse(OutboxPublishing.isEligible(status: status, transaction: charge))
+        }
+        for state in [ReviewState.personal, .pending, .published] {
+            charge.state = state
+            XCTAssertFalse(OutboxPublishing.isEligible(status: "queued", transaction: charge))
+        }
+        charge.state = .queued
+        charge.isRemovedFromSource = true
+        XCTAssertFalse(OutboxPublishing.isEligible(status: "failed", transaction: charge))
+        charge.isRemovedFromSource = false
+        charge.isCredit = true
+        XCTAssertFalse(OutboxPublishing.isEligible(status: "queued", transaction: charge))
+    }
+
     @MainActor func testDraftPublishesApprovedDescriptionDateAndCustomTotal() throws {
         let date = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-09T00:00:00Z"))
         let record = TransactionRecord(source: .csv, accountName: "Test", merchant: "Cafe", date: date, amountMinor: 10000)

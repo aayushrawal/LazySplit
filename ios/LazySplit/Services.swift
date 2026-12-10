@@ -230,8 +230,8 @@ actor APIClient {
         let _: EmptyResponse = try await request("/v1/devices/current", method: "PUT", body: DeviceBody(token: token, timezone: TimeZone.current.identifier, digestHour: 19, enabled: enabled))
     }
 
-    func publish(_ body: PublishBody) async throws -> Int {
-        let response: PublishResponse = try await request("/v1/splitwise/publish", method: "POST", body: body, idempotencyKey: UUID().uuidString)
+    func publish(_ body: PublishBody, idempotencyKey: String, sessionToken: String) async throws -> Int {
+        let response: PublishResponse = try await request("/v1/splitwise/publish", method: "POST", body: body, idempotencyKey: idempotencyKey, sessionToken: sessionToken)
         return response.expenseID
     }
 }
