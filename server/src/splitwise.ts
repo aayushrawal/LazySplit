@@ -146,6 +146,10 @@ export async function refreshCache(userID: string): Promise<void> {
     [userID, JSON.stringify(me.user), JSON.stringify(friends.friends), JSON.stringify(groups.groups), JSON.stringify(categories.categories)]);
 }
 
+export function expenseNotes(transactionDay: string, marker: string): string {
+  return `Transaction date: ${transactionDay}\n${marker}`;
+}
+
 async function publishExpense(userID: string, body: z.infer<typeof publishSchema>): Promise<number> {
   const token = await tokenFor(userID), marker = `LazySplit:${body.draftID}`;
   const prior = await pool.query<{ splitwise_expense_id: string | null }>("SELECT splitwise_expense_id FROM split_drafts WHERE id=$1 AND user_id=$2", [body.draftID, userID]);
@@ -160,7 +164,7 @@ async function publishExpense(userID: string, body: z.infer<typeof publishSchema
   const friendOwed = body.participants.reduce((sum, item) => sum + item.owedMinor, 0);
   if (friendOwed > body.amountMinor) throw Object.assign(new Error("Participant shares exceed the expense total."), { statusCode: 422 });
   const payload: Record<string, string | number | boolean | null> = {
-    cost: (body.amountMinor / 100).toFixed(2), description: body.merchant, details: marker, date: body.date,
+    cost: (body.amountMinor / 100).toFixed(2), description: body.merchant, details: expenseNotes(date, marker), date: body.date,
     currency_code: body.currencyCode, group_id: body.groupID ?? 0,
     users__0__user_id: selfID, users__0__paid_share: (body.amountMinor / 100).toFixed(2), users__0__owed_share: ((body.amountMinor - friendOwed) / 100).toFixed(2)
   };

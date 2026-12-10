@@ -3,7 +3,12 @@ import test from "node:test";
 import Fastify from "fastify";
 import { pool } from "./db.js";
 import { hash } from "./crypto.js";
-import { splitwiseRoutes } from "./splitwise.js";
+import { expenseNotes, splitwiseRoutes } from "./splitwise.js";
+
+test("Splitwise notes contain only the transaction date and the unchanged retry marker", () => {
+  const marker = "LazySplit:abcb46f5-468d-4b68-ab77-a2f22e5236e2";
+  assert.equal(expenseNotes("2026-12-09", marker), `Transaction date: 2026-12-09\n${marker}`);
+});
 
 test("group directory is user scoped and strips self, non-groups, and private provider fields", async (t) => {
   const self = { id: 7, first_name: "Me" };
