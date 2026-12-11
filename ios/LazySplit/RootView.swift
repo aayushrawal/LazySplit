@@ -441,7 +441,13 @@ struct InboxView: View {
     }
 
     private func transactionLink(_ transaction: TransactionRecord, colors: [String: Int]) -> some View {
-        NavigationLink { SplitEditorView(transaction: transaction) } label: {
+        NavigationLink {
+            if reviewScope == .reviewed && transaction.state == .queued {
+                ReviewedChargeEditor(transaction: transaction)
+            } else {
+                SplitEditorView(transaction: transaction)
+            }
+        } label: {
             TransactionRow(transaction: transaction, accountColor: colorCodeByAccount ? AccountColors.color(for: transaction.accountColorKey, in: colors) : nil)
         }
         .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 14))
@@ -536,10 +542,36 @@ struct InboxBulkActionBar: View {
     }
 }
 
+private struct ReviewedChargeEditor: View {
+    let transaction: TransactionRecord
+    @Query private var drafts: [SplitDraft]
+    @Query(filter: #Predicate<ExportAttempt> { $0.status == "queued" }) private var attempts: [ExportAttempt]
+
+    init(transaction: TransactionRecord) {
+        self.transaction = transaction
+        let id = transaction.id
+        _drafts = Query(filter: #Predicate<SplitDraft> { $0.transactionID == id })
+    }
+
+    var body: some View {
+        if let draft = drafts.first(where: { draft in attempts.contains { draft.canEdit($0, transaction: transaction) } }),
+           let attempt = attempts.first(where: { draft.canEdit($0, transaction: transaction) }) {
+            SplitEditorView(transaction: transaction, draft: draft, attempt: attempt)
+        } else {
+            SplitEditorView(transaction: transaction)
+        }
+    }
+}
+
 struct SplitEditorView: View {
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
     @Environment(AppSession.self) private var session
     let transaction: TransactionRecord
+    private let editingDraft: SplitDraft?
+    private let editingAttempt: ExportAttempt?
+    private let originalGroupID: Int?
+    private let savedPeople: [SplitwiseFriend]
     @Query private var rules: [SuggestionRule]
     @State private var friends: [SplitwiseFriend] = []
     @State private var groups: [FriendGroup] = []
@@ -557,7 +589,12 @@ struct SplitEditorView: View {
 
     private var customDescription: String? { ExpenseDescription.customTitle(descriptionText) }
     private var descriptionIsValid: Bool { (customDescription?.utf16.count ?? 0) <= ExpenseDescription.maxTitleLength }
-    private var postedDescription: String { ExpenseDescription.posted(customDescription ?? transaction.merchant, date: transaction.date) }
+    private var expenseDate: Date { editingDraft?.expenseDate ?? transaction.date }
+    private var postedDescription: String { ExpenseDescription.posted(customDescription ?? transaction.merchant, date: expenseDate) }
+    private var canSaveSplit: Bool {
+        if let editingDraft, let editingAttempt { return editingDraft.canEdit(editingAttempt, transaction: transaction) }
+        return transaction.canSplit
+    }
     private var splitTotal: Int? {
         if totalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return transaction.amountMinor > 0 ? transaction.amountMinor : nil
@@ -570,19 +607,40 @@ struct SplitEditorView: View {
     }
 
     private var splitPeople: [SplitwiseFriend] {
-        guard let group = splitwiseGroups.first(where: { $0.id == splitwiseGroupID }) else { return friends }
+        let originalPeople = editingDraft != nil && originalGroupID == splitwiseGroupID ? savedPeople : []
+        guard let group = splitwiseGroups.first(where: { $0.id == splitwiseGroupID }) else {
+            if splitwiseGroupID != nil { return originalPeople }
+            let friendIDs = Set(friends.map(\.id))
+            return friends + originalPeople.filter { !friendIDs.contains($0.id) }
+        }
         let saved = Dictionary(uniqueKeysWithValues: friends.map { ($0.id, $0) })
         return group.members.map { member in
             saved[member.id] ?? SplitwiseFriend(id: member.id, firstName: member.firstName, lastName: member.lastName)
         }
     }
 
-    init(transaction: TransactionRecord, initialMode: SplitMode = .equal, initialSelected: Set<Int> = []) {
+    init(transaction: TransactionRecord, initialMode: SplitMode = .equal, initialSelected: Set<Int> = [],
+         draft: SplitDraft? = nil, attempt: ExportAttempt? = nil) {
         self.transaction = transaction
-        _descriptionText = State(initialValue: transaction.customDescription ?? "")
-        _splitMode = State(initialValue: initialMode)
-        _selected = State(initialValue: initialSelected)
+        editingDraft = draft
+        editingAttempt = attempt
+        originalGroupID = draft?.splitwiseGroupID
+        savedPeople = draft?.participants.map { SplitwiseFriend(id: $0.splitwiseUserID, firstName: $0.displayName, lastName: nil) } ?? []
+        let date = draft?.expenseDate ?? transaction.date
+        let title = draft?.expenseDescription.map { ExpenseDescription.editableTitle($0, date: date) }
+        _descriptionText = State(initialValue: title ?? transaction.customDescription ?? "")
+        _splitMode = State(initialValue: draft.map { $0.splitKind == SplitMode.equal.rawValue ? .equal : .exact } ?? initialMode)
+        _selected = State(initialValue: draft.map { Set($0.participants.map(\.splitwiseUserID)) } ?? initialSelected)
         _parts = State(initialValue: Dictionary(uniqueKeysWithValues: initialSelected.map { ($0, 1) }))
+        _splitwiseGroupID = State(initialValue: draft?.splitwiseGroupID)
+        _totalText = State(initialValue: draft.map { Self.amountInput($0.expenseAmountMinor ?? transaction.amountMinor) } ?? "")
+        _exactAmounts = State(initialValue: Dictionary(uniqueKeysWithValues: (draft?.participants ?? []).map {
+            ($0.splitwiseUserID, Self.amountInput($0.owedMinor))
+        }))
+    }
+
+    private static func amountInput(_ minor: Int) -> String {
+        "\(minor / 100)\(Locale.current.decimalSeparator ?? ".")\(String(format: "%02d", minor % 100))"
     }
 
     private var amountIsValid: Bool {
@@ -611,7 +669,7 @@ struct SplitEditorView: View {
             Section {
                 LabeledContent("Merchant", value: transaction.merchant)
                 LabeledContent("Original charge") { Text(transaction.amount, format: .currency(code: transaction.currencyCode)).fontWeight(.semibold) }
-                LabeledContent("Date", value: transaction.date.formatted(InboxMonth.dayFormat.year()))
+                LabeledContent("Date", value: expenseDate.formatted(InboxMonth.dayFormat.year()))
                 LabeledContent("Category", value: TransactionClassification.category(for: transaction).name)
                 if TransactionClassification.category(for: transaction).inferred { Text("Suggested from the merchant name.").font(.caption).foregroundStyle(.secondary) }
                 if let detail = transaction.categoryDetail { LabeledContent("Detail", value: TransactionClassification.title(detail)) }
@@ -621,12 +679,12 @@ struct SplitEditorView: View {
             Section("Description") {
                 TextField("Description", text: $descriptionText, prompt: Text(transaction.merchant))
                 if !descriptionIsValid { Text("Shorten the description to leave room for the date.").foregroundStyle(.red) }
-                if customDescription != transaction.customDescription {
+                if editingDraft == nil && customDescription != transaction.customDescription {
                     Button("Save description") { saveDescription() }.disabled(!descriptionIsValid)
                 }
                 LabeledContent("Splitwise preview", value: postedDescription)
             }
-            if transaction.canSplit {
+            if canSaveSplit {
                 Section("Split total") {
                     LabeledContent("Amount to split") {
                         TextField("Full charge", text: $totalText)
@@ -653,10 +711,13 @@ struct SplitEditorView: View {
                 if transaction.isCredit { Text("Credit or refund. This is not a splittable charge.") }
                 if let error = session.reviewSyncError { Text(error).foregroundStyle(.orange) }
             }
-            if !splitwiseGroups.isEmpty || splitwiseGroupsError != nil {
+            if !splitwiseGroups.isEmpty || splitwiseGroupsError != nil || splitwiseGroupID != nil {
                 Section("Splitwise destination") {
                     Picker("Group", selection: $splitwiseGroupID) {
                         Text("No group").tag(nil as Int?)
+                        if let originalGroupID, !splitwiseGroups.contains(where: { $0.id == originalGroupID }) {
+                            Text("Saved Splitwise group").tag(Optional(originalGroupID))
+                        }
                         ForEach(splitwiseGroups) { group in Text(group.name).tag(Optional(group.id)) }
                     }
                     if let splitwiseGroupsError { Text(splitwiseGroupsError).font(.caption).foregroundStyle(.secondary) }
@@ -670,6 +731,9 @@ struct SplitEditorView: View {
                 Picker("Split", selection: $splitMode) {
                     ForEach(SplitMode.allCases) { Text($0.title).tag($0) }
                 }.pickerStyle(.segmented)
+                if editingDraft?.splitKind == SplitMode.parts.rawValue && splitMode == .exact {
+                    Text("Saved shares from the original parts split are shown as exact amounts.").font(.caption).foregroundStyle(.secondary)
+                }
                 if splitMode == .parts {
                     Stepper("Your parts: \(selfParts)", value: $selfParts, in: 1...99)
                     Text("Give someone 2 parts when they are covering two people's share. Parts are converted to exact amounts with cent-safe rounding.").font(.caption).foregroundStyle(.secondary)
@@ -720,28 +784,41 @@ struct SplitEditorView: View {
                 }
             }
             Section {
-                Button("Approve and add to outbox") { approve() }
-                    .frame(maxWidth: .infinity).disabled(selected.isEmpty || !amountIsValid || !descriptionIsValid || !transaction.canSplit)
+                Button(editingDraft == nil ? "Approve and add to outbox" : "Save changes") { approve() }
+                    .frame(maxWidth: .infinity).disabled(selected.isEmpty || !amountIsValid || !descriptionIsValid || !canSaveSplit)
             }
         }
-        .navigationTitle("Split expense").navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(editingDraft == nil ? "Split expense" : "Edit queued split").navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if editingDraft != nil {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+            }
+        }
         .onChange(of: splitwiseGroupID) { _, groupID in
             selected = groupID == nil ? [] : Set(splitwiseGroups.first(where: { $0.id == groupID })?.members.map(\.id) ?? [])
             exactAmounts.removeAll()
             parts.removeAll()
         }
         .task {
-            if session.isDemoMode { friends = session.demoFriends; if selected.isEmpty { applySuggestion() }; selected.formIntersection(Set(friends.map(\.id))); return }
+            if session.isDemoMode {
+                friends = session.demoFriends
+                if editingDraft == nil { if selected.isEmpty { applySuggestion() }; selected.formIntersection(Set(friends.map(\.id))) }
+                return
+            }
             async let remoteGroups = session.api.splitwiseGroups()
             do {
                 async let liveFriends = session.api.friends()
                 async let liveGroups = session.api.friendGroups()
                 friends = try await liveFriends
                 groups = try await liveGroups
-                applySuggestion()
-                selected.formIntersection(Set(friends.map(\.id)))
+                if editingDraft == nil { applySuggestion(); selected.formIntersection(Set(friends.map(\.id))) }
             } catch { }
-            do { splitwiseGroups = try await remoteGroups }
+            do {
+                splitwiseGroups = try await remoteGroups
+                if editingDraft != nil, let group = splitwiseGroups.first(where: { $0.id == splitwiseGroupID }) {
+                    selected.formIntersection(Set(group.members.map(\.id)))
+                }
+            }
             catch { splitwiseGroupsError = "Could not load Splitwise groups: \(error.localizedDescription)" }
         }
     }
@@ -768,13 +845,17 @@ struct SplitEditorView: View {
         }
     }
     private func approve() {
-        guard transaction.canSplit, !selected.isEmpty, amountIsValid, descriptionIsValid, let splitTotal,
+        guard canSaveSplit, !selected.isEmpty, amountIsValid, descriptionIsValid, let splitTotal,
               selected.isSubset(of: Set(splitPeople.map(\.id))) else { return }
         let ids = selected.sorted()
         let shares = calculated.friends
         let owed = ids.map { shares[$0] ?? 0 }
         let people = splitPeople
         let participants = zip(ids, owed).map { id, amount in SplitParticipant(splitwiseUserID: id, displayName: people.first(where: { $0.id == id })?.displayName ?? "Friend", owedMinor: amount) }
+        if let draft = editingDraft {
+            saveEdits(to: draft, participants: participants, total: splitTotal)
+            return
+        }
         let draft = SplitDraft(transactionID: transaction.id, splitwiseGroupID: splitwiseGroupID, splitKind: splitMode.rawValue,
                                participants: participants, expenseDescription: postedDescription, expenseAmountMinor: splitTotal, expenseDate: transaction.date)
         let attempt = ExportAttempt(draftID: draft.id)
@@ -790,5 +871,30 @@ struct SplitEditorView: View {
         }
         if let existing = rules.first(where: { $0.normalizedMerchant == TransactionFingerprint.normalize(transaction.merchant) }) { existing.confirmations += 1; existing.updatedAt = .now }
         else { modelContext.insert(SuggestionRule(merchant: transaction.merchant, participantIDs: ids, participantNames: participants.map(\.displayName), splitKind: draft.splitKind)) }
+    }
+
+    private func saveEdits(to draft: SplitDraft, participants: [SplitParticipant], total: Int) {
+        let oldParticipants = draft.participants
+        let old = (draft.splitwiseGroupID, draft.splitKind, draft.expenseDescription, draft.expenseAmountMinor, draft.expenseDate, transaction.customDescription)
+        let date = expenseDate
+        draft.splitwiseGroupID = splitwiseGroupID
+        draft.splitKind = splitMode.rawValue
+        draft.expenseDescription = postedDescription
+        draft.expenseAmountMinor = total
+        draft.expenseDate = date
+        transaction.customDescription = customDescription
+        participants.forEach { modelContext.insert($0) }
+        draft.participants = participants
+        do {
+            try modelContext.save()
+            oldParticipants.forEach { modelContext.delete($0) }
+            dismiss()
+        } catch {
+            // Revert just this edit; unrelated local changes may be awaiting autosave.
+            (draft.splitwiseGroupID, draft.splitKind, draft.expenseDescription, draft.expenseAmountMinor, draft.expenseDate, transaction.customDescription) = old
+            draft.participants = oldParticipants
+            participants.forEach { modelContext.delete($0) }
+            saveError = "Could not save the changes to this split."
+        }
     }
 }

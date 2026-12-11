@@ -66,11 +66,20 @@ enum ExpenseDescription {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    static func posted(_ title: String, date: Date) -> String {
+    private static func dateSuffix(_ date: Date) -> String {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withFullDate]
         formatter.timeZone = .gmt
-        let suffix = " · \(formatter.string(from: date))"
+        return " · \(formatter.string(from: date))"
+    }
+
+    static func editableTitle(_ description: String, date: Date) -> String {
+        let suffix = dateSuffix(date)
+        return description.hasSuffix(suffix) ? String(description.dropLast(suffix.count)) : description
+    }
+
+    static func posted(_ title: String, date: Date) -> String {
+        let suffix = dateSuffix(date)
         var length = suffix.utf16.count
         let prefix = title.prefix { character in
             length += String(character).utf16.count
@@ -186,6 +195,12 @@ final class SplitDraft {
             date: date, amountMinor: expenseAmountMinor ?? transaction.amountMinor,
             currencyCode: transaction.currencyCode, groupID: splitwiseGroupID,
             participants: participants.map { PublishParticipant(userID: $0.splitwiseUserID, owedMinor: $0.owedMinor, paidMinor: $0.paidMinor) })
+    }
+
+    func canEdit(_ attempt: ExportAttempt, transaction: TransactionRecord) -> Bool {
+        attempt.draftID == id && transaction.id == transactionID && attempt.status == "queued" &&
+        attempt.splitwiseExpenseID == nil && transaction.state == .queued && !transaction.isDeleted &&
+        !transaction.isRemovedFromSource && !transaction.isCredit
     }
 }
 

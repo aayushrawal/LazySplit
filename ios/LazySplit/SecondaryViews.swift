@@ -382,6 +382,7 @@ struct OutboxView: View {
     @State private var selected = Set<UUID>()
     @State private var confirmation: PublishSelection?
     @State private var resultMessage: String?
+    @State private var editingRow: Row?
 
     private struct PublishSelection: Identifiable {
         let id = UUID()
@@ -429,16 +430,21 @@ struct OutboxView: View {
                 } else {
                     HStack {
                         expenseLabel(row)
+                        if !selecting && row.draft.canEdit(row.attempt, transaction: row.transaction) {
+                            Button("Edit") { editingRow = row }
+                                .buttonStyle(.bordered)
+                                .accessibilityLabel("Edit \(row.title)")
+                        }
                         if row.eligible && !selecting {
                             Button(row.attempt.status == "failed" ? "Retry" : "Publish") { confirm([row]) }
-                                .buttonStyle(.bordered)
+                                .buttonStyle(.bordered).disabled(session.isDemoMode)
                                 .accessibilityLabel("Publish \(row.title) to Splitwise")
                         }
                     }
                 }
             }
         }
-        .disabled(publishing || session.isDemoMode)
+        .disabled(publishing)
         .navigationTitle("Outbox")
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -471,6 +477,11 @@ struct OutboxView: View {
             Text(selection.description)
         }
         .overlay { if publishing { ProgressView("Publishing…").padding().background(.regularMaterial, in: .rect(cornerRadius: 14)) } }
+        .sheet(item: $editingRow) { row in
+            NavigationStack {
+                SplitEditorView(transaction: row.transaction, draft: row.draft, attempt: row.attempt)
+            }
+        }
     }
 
     private func expenseLabel(_ row: Row) -> some View {

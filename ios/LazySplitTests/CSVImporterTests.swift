@@ -5,6 +5,23 @@ import PDFKit
 @testable import LazySplit
 
 final class CSVImporterTests: XCTestCase {
+    @MainActor func testOnlyUnpublishedQueuedDraftCanBeEdited() {
+        let charge = TransactionRecord(source: .csv, accountName: "Test", merchant: "Cafe", date: .now, amountMinor: 1000, state: .queued)
+        let draft = SplitDraft(transactionID: charge.id)
+        let attempt = ExportAttempt(draftID: draft.id)
+        XCTAssertTrue(draft.canEdit(attempt, transaction: charge))
+        for status in ["publishing", "published", "failed", "removed"] {
+            attempt.status = status
+            XCTAssertFalse(draft.canEdit(attempt, transaction: charge))
+        }
+        attempt.status = "queued"
+        charge.isRemovedFromSource = true
+        XCTAssertFalse(draft.canEdit(attempt, transaction: charge))
+        let day = Date(timeIntervalSince1970: 0)
+        let description = ExpenseDescription.posted("Cafe · Lunch", date: day)
+        XCTAssertEqual(ExpenseDescription.editableTitle(description, date: day), "Cafe · Lunch")
+    }
+
     @MainActor func testOutboxOnlyAllowsQueuedOrFailedEligibleExpenses() {
         let charge = TransactionRecord(source: .csv, accountName: "Test", merchant: "Cafe", date: .now, amountMinor: 1000, state: .queued)
         XCTAssertTrue(OutboxPublishing.isEligible(status: "queued", transaction: charge))
