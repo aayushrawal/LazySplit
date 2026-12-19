@@ -60,9 +60,9 @@ final class AppSession {
     private static let transactionSyncKey = "transactions.lastSuccessfulSyncAt"
     let api = APIClient()
 
-    func refreshTransactions(in context: ModelContext, force: Bool = false) async {
+    func refreshTransactions(in context: ModelContext, force: Bool = false, bypassThrottle: Bool = false) async {
         guard !isDemoMode, isAuthenticated, !isRefreshingTransactions else { return }
-        if !force, let lastRefreshFinishedAt, Date.now.timeIntervalSince(lastRefreshFinishedAt) < 30 { return }
+        if !force, !bypassThrottle, let lastRefreshFinishedAt, Date.now.timeIntervalSince(lastRefreshFinishedAt) < 30 { return }
         let sessionToken = KeychainStore.read("sessionToken")
         guard sessionToken != nil else { return }
         isRefreshingTransactions = true
@@ -86,7 +86,7 @@ final class AppSession {
                 let draftIDs = Set(drafts.map(\.id))
                 retainedRemovedIDs = Set(drafts.map(\.transactionID))
                 if !draftIDs.isEmpty {
-                    for attempt in try context.fetch(FetchDescriptor<ExportAttempt>()) where draftIDs.contains(attempt.draftID) && attempt.status != "published" {
+                    for attempt in try context.fetch(FetchDescriptor<ExportAttempt>()) where draftIDs.contains(attempt.draftID) && attempt.status != "published" && attempt.status != "combined" {
                         attempt.status = "removed"
                         attempt.errorMessage = "The source transaction was removed by the financial institution and cannot be published."
                     }
@@ -102,6 +102,7 @@ final class AppSession {
                     continue
                 }
                 if let current = byID[item.id] {
+                    let wasRemoved = current.isRemovedFromSource
                     if current.isRemovedFromSource { current.isRemovedFromSource = false }
                     if current.externalID != item.externalID { current.externalID = item.externalID }
                     if current.sourceRaw != item.source.rawValue { current.sourceRaw = item.source.rawValue }
@@ -114,7 +115,7 @@ final class AppSession {
                     if current.currencyCode != item.currencyCode { current.currencyCode = item.currencyCode }
                     // Refresh financial fields without discarding offline review decisions or drafts.
                     let unchanged = reviewVersions[current.id].map { $0.0 == current.updatedAt && !$0.1 } ?? false
-                    if unchanged && !current.reviewNeedsSync && current.state != item.state && ([.pending, .needsReview, .personal, .sharedDraft].contains(current.state) || item.state == .published) {
+                    if unchanged && !current.reviewNeedsSync && current.state != item.state && (wasRemoved || [.pending, .needsReview, .personal, .sharedDraft].contains(current.state) || item.state == .published) {
                         if current.state == .pending && item.state == .needsReview { current.inboxReceivedAt = receivedAt }
                         current.state = item.state
                     }
@@ -136,6 +137,7 @@ final class AppSession {
                     if current.country != item.country { current.country = item.country }
                     if current.paymentChannel != item.paymentChannel { current.paymentChannel = item.paymentChannel }
                     if current.isCredit != (item.isCredit ?? false) { current.isCredit = item.isCredit ?? false }
+                    if (current.isCombined == true) != (item.isCombined == true) { current.isCombined = item.isCombined }
                 }
             }
             try context.save()

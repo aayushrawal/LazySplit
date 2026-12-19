@@ -73,11 +73,20 @@ export async function splitwiseRoutes(app: FastifyInstance): Promise<void> {
     if (existing.rows[0]?.status_code) return reply.code(existing.rows[0].status_code).send(existing.rows[0].response);
     await pool.query("INSERT INTO idempotency_keys(user_id,idempotency_key) VALUES($1,$2) ON CONFLICT DO NOTHING", [request.userID, key]);
     const result = await transaction(async (client) => {
-      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [request.userID + body.transactionID]);
-      const source = await client.query("SELECT review_state,pending,is_credit FROM transactions WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL", [body.transactionID, request.userID]);
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [request.userID + body.transactionID.toLowerCase()]);
+      const source = await client.query("SELECT review_state,pending,is_credit,is_combined,amount_minor,currency_code FROM transactions WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL AND combined_into IS NULL FOR UPDATE", [body.transactionID, request.userID]);
       if (!source.rowCount) throw Object.assign(new Error("Transaction not found."), { statusCode: 404 });
       if (source.rows[0].review_state === "personal" || source.rows[0].pending || source.rows[0].is_credit) {
         throw Object.assign(new Error("Personal transactions, pending charges, and credits cannot be published."), { statusCode: 409 });
+      }
+      const prior = await client.query("SELECT id FROM split_drafts WHERE user_id=$1 AND transaction_id=$2 AND id<>$3", [request.userID, body.transactionID, body.draftID]);
+      if (prior.rowCount) throw Object.assign(new Error("This charge already has a publishing attempt. Retry the original draft instead."), { statusCode: 409 });
+      if (source.rows[0].is_combined) {
+        const members = await client.query("SELECT amount_minor,currency_code,deleted_at,pending,is_credit FROM transactions WHERE user_id=$1 AND combined_into=$2 FOR UPDATE", [request.userID, body.transactionID]);
+        if (members.rows.length < 2 || members.rows.some(row => row.deleted_at || row.pending || row.is_credit || Number(row.amount_minor) <= 0 || row.currency_code !== source.rows[0].currency_code) ||
+            members.rows.reduce((sum, row) => sum + Number(row.amount_minor), 0) !== Number(source.rows[0].amount_minor)) {
+          throw Object.assign(new Error("The original charges changed since combining. This combined expense cannot be published."), { statusCode: 409 });
+        }
       }
       return publishExpense(request.userID, body);
     });
@@ -173,6 +182,13 @@ async function publishExpense(userID: string, body: z.infer<typeof publishSchema
     payload[`users__${index + 1}__paid_share`] = (participant.paidMinor / 100).toFixed(2);
     payload[`users__${index + 1}__owed_share`] = (participant.owedMinor / 100).toFixed(2);
   });
+  // Persist the attempt before contacting Splitwise. A timeout may mean an
+  // expense was created; the charge must not be combined or republished under
+  // a different marker until that attempt is resolved.
+  await pool.query(
+    `INSERT INTO split_drafts(id,user_id,transaction_id,payload,state,marker) VALUES($1,$2,$3,$4::jsonb,'publishing',$5)
+     ON CONFLICT(id) DO NOTHING`,
+    [body.draftID, userID, body.transactionID, JSON.stringify(body), marker]);
   const created = await sw<{ expenses: { id: number }[] }>(token, "/create_expense", { method: "POST", body: JSON.stringify(payload) });
   const id = created.expenses[0]?.id;
   if (!id) throw new Error("Splitwise did not return the created expense.");

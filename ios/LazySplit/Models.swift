@@ -116,6 +116,7 @@ final class TransactionRecord {
     var paymentChannel: String?
     var isCredit: Bool = false
     var isRemovedFromSource: Bool = false
+    var isCombined: Bool?
     var reviewNeedsSync: Bool = false
     var reviewHasSynced: Bool = false
     // Nil on migrated caches: existing history must not all become "New" after an update.
@@ -128,6 +129,10 @@ final class TransactionRecord {
 
     var canClassify: Bool { [.needsReview, .sharedDraft, .personal].contains(state) }
     var canSplit: Bool { !isCredit && !isRemovedFromSource && [.needsReview, .sharedDraft].contains(state) }
+    var canCombine: Bool {
+        !isDeleted && !isCredit && !isRemovedFromSource && isCombined != true && amountMinor > 0 &&
+        [.needsReview, .personal, .sharedDraft, .queued].contains(state)
+    }
     var displayDescription: String { customDescription ?? merchant }
     var locationLabel: String {
         let parts = [city, region, country].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }

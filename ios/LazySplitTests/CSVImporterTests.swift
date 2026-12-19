@@ -5,6 +5,21 @@ import PDFKit
 @testable import LazySplit
 
 final class CSVImporterTests: XCTestCase {
+    @MainActor func testCombineSelectionValidatesCurrencyAndOriginalCharges() {
+        let first = TransactionRecord(source: .csv, accountName: "Card A", merchant: "Cafe", date: .now, amountMinor: 1750)
+        let second = TransactionRecord(source: .csv, accountName: "Card B", merchant: "Taxi", date: .now, amountMinor: 2250)
+        XCTAssertTrue(CombineSelection.valid([first, second]))
+        XCTAssertFalse(CombineSelection.valid([first, first]))
+        second.currencyCode = "EUR"
+        XCTAssertFalse(CombineSelection.valid([first, second]))
+        second.currencyCode = "USD"; second.state = .queued; first.state = .queued
+        XCTAssertTrue(CombineSelection.valid([first, second]))
+        second.isCombined = true
+        XCTAssertFalse(CombineSelection.valid([first, second]))
+        second.isCombined = false; second.state = .published
+        XCTAssertFalse(CombineSelection.valid([first, second]))
+    }
+
     @MainActor func testOnlyUnpublishedQueuedDraftCanBeEdited() {
         let charge = TransactionRecord(source: .csv, accountName: "Test", merchant: "Cafe", date: .now, amountMinor: 1000, state: .queued)
         let draft = SplitDraft(transactionID: charge.id)

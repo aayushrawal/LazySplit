@@ -427,6 +427,15 @@ struct ConnectedAccountSummary: Identifiable, Decodable {
 struct PublishParticipant: Encodable, Sendable { let userID: Int; let owedMinor: Int; let paidMinor: Int }
 struct PublishBody: Encodable, Sendable { let draftID: UUID; let transactionID: UUID; let merchant: String; let date: Date; let amountMinor: Int; let currencyCode: String; let groupID: Int?; let participants: [PublishParticipant] }
 private struct PublishResponse: Decodable { let expenseID: Int }
+struct CombinedChargeRequest: Encodable, Sendable {
+    let id: UUID
+    let name: String
+    let transactionIDs: [UUID]
+}
+struct CombinedChargeResponse: Decodable, Sendable {
+    let id: UUID
+}
+
 struct RemoteTransaction: Decodable {
     let accountID: UUID?
     let categoryDetail: String?; let city: String?; let region: String?; let country: String?
@@ -435,6 +444,7 @@ struct RemoteTransaction: Decodable {
     let merchant: String; let originalDescription: String; let date: Date; let amountMinor: Int; let currencyCode: String
     let state: ReviewState; let category: String?; let fingerprint: String; let possibleDuplicateID: UUID?
     var deleted: Bool = false
+    var isCombined: Bool? = nil
 }
 struct TransactionSyncResult { let transactions: [RemoteTransaction]; let syncTimestamp: Date }
 private struct TransactionsResponse: Decodable { let transactions: [RemoteTransaction]; let nextCursor: UUID?; let syncTimestamp: Date? }

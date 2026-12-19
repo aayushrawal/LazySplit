@@ -47,3 +47,14 @@ test("review batches are bounded and validate states", () => {
   assert.throws(() => reviewUpdatesSchema.parse({ updates: [] }));
   assert.throws(() => reviewUpdatesSchema.parse({ updates: [{ id, state: "published" }] }));
 });
+import { combineSchema, combinedAmount } from "./transactions.js";
+
+test("combine rejects repeated IDs and mixed currencies, and sums minor units", () => {
+  const ids = ["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"];
+  const id = "00000000-0000-4000-8000-000000000003";
+  assert.equal(combineSchema.parse({ id, name: "  Trip  ", transactionIDs: ids }).name, "Trip");
+  assert.throws(() => combineSchema.parse({ id, name: "Trip", transactionIDs: [ids[0], ids[0]] }));
+  assert.deepEqual(combinedAmount([{ amount_minor: "101", currency_code: "USD" }, { amount_minor: "202", currency_code: "USD" }]), { total: 303, currency: "USD" });
+  assert.throws(() => combinedAmount([{ amount_minor: "101", currency_code: "USD" }, { amount_minor: "202", currency_code: "EUR" }]));
+  assert.throws(() => combinedAmount([{ amount_minor: "-101", currency_code: "USD" }, { amount_minor: "202", currency_code: "USD" }]));
+});

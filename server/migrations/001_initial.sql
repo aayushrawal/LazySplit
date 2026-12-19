@@ -89,6 +89,9 @@ ALTER TABLE transactions ADD COLUMN IF NOT EXISTS country text;
 ALTER TABLE transactions ADD COLUMN IF NOT EXISTS payment_channel text;
 ALTER TABLE transactions ADD COLUMN IF NOT EXISTS is_credit boolean NOT NULL DEFAULT false;
 ALTER TABLE transactions ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS combined_into uuid;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS is_combined boolean NOT NULL DEFAULT false;
+CREATE INDEX IF NOT EXISTS transactions_combined_into_idx ON transactions(user_id, combined_into);
 CREATE INDEX IF NOT EXISTS transactions_user_updated_idx ON transactions(user_id, updated_at, id);
 
 CREATE TABLE IF NOT EXISTS splitwise_cache (

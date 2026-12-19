@@ -383,6 +383,7 @@ struct OutboxView: View {
     @State private var confirmation: PublishSelection?
     @State private var resultMessage: String?
     @State private var editingRow: Row?
+    @State private var combining: CombineSelection?
 
     private struct PublishSelection: Identifiable {
         let id = UUID()
@@ -405,7 +406,7 @@ struct OutboxView: View {
             .map { ($0.id, $0) })
         let byDraft = Dictionary(uniqueKeysWithValues: drafts.map { ($0.id, $0) })
         return attempts.compactMap { attempt in
-            guard let draft = byDraft[attempt.draftID], let transaction = byTransaction[draft.transactionID],
+            guard attempt.status != "combined", let draft = byDraft[attempt.draftID], let transaction = byTransaction[draft.transactionID],
                   transaction.state != .personal, !transaction.isCredit else { return nil }
             return Row(attempt: attempt, draft: draft, transaction: transaction)
         }
@@ -459,11 +460,23 @@ struct OutboxView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if selecting {
                 let chosen = eligible.filter { selected.contains($0.id) }
-                HStack {
-                    Text("\(chosen.count) selected").monospacedDigit()
-                    Spacer()
-                    Button("Publish selected") { confirm(chosen) }
-                        .buttonStyle(.borderedProminent).disabled(chosen.isEmpty || publishing)
+                VStack(spacing: 8) {
+                    HStack {
+                        Text("\(chosen.count) selected").monospacedDigit()
+                        Spacer()
+                        Button("Publish selected") { confirm(chosen) }
+                            .buttonStyle(.borderedProminent).disabled(chosen.isEmpty || publishing)
+                    }
+                    if chosen.count >= 2 {
+                        Button {
+                            combining = CombineSelection(charges: chosen.map(\.transaction), attempts: chosen.map(\.attempt))
+                        } label: {
+                            Label("Combine selected", systemImage: "rectangle.stack.badge.plus").frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(publishing || !CombineSelection.valid(chosen.map(\.transaction)) ||
+                            !chosen.allSatisfy { $0.draft.canEdit($0.attempt, transaction: $0.transaction) })
+                    }
                 }.padding().background(.regularMaterial)
             }
         }
@@ -480,6 +493,13 @@ struct OutboxView: View {
         .sheet(item: $editingRow) { row in
             NavigationStack {
                 SplitEditorView(transaction: row.transaction, draft: row.draft, attempt: row.attempt)
+            }
+        }
+        .sheet(item: $combining) { selection in
+            CombineChargesView(selection: selection) {
+                selected.removeAll()
+                selecting = false
+                resultMessage = "Combined charges are ready in Review."
             }
         }
     }

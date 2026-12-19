@@ -191,6 +191,7 @@ struct InboxView: View {
     @State private var search = ""
     @State private var debouncedSearch = ""
     @State private var selected = Set<UUID>()
+    @State private var combining: CombineSelection?
     @State private var undoActions: [(TransactionRecord, ReviewState)] = []
     @State private var lastAction = ""
     @State private var collapsedGroups = Set<String>()
@@ -231,6 +232,7 @@ struct InboxView: View {
         let groups = snapshot.historyGroups
         let arrivals = snapshot.newTransactions
         let displayedArrivals = Array(arrivals.prefix(newDisplayLimit))
+        let combineCandidates = selected.count >= 2 ? allTransactions.filter { selected.contains($0.id) } : []
         List(selection: $selected) {
             if reviewScope == .toReview {
                 Section {
@@ -384,6 +386,9 @@ struct InboxView: View {
         .sheet(isPresented: $showingFilters) {
             InboxFilterSheet(filters: $filters, transactions: snapshot.visible, allowedStates: reviewScope.states)
         }
+        .sheet(item: $combining) { selection in
+            CombineChargesView(selection: selection) { selected.removeAll(); undoActions = [] }
+        }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button { showingFilters = true } label: {
@@ -423,6 +428,17 @@ struct InboxView: View {
                             markPersonal: { bulkSet(.personal) },
                             returnToReview: { bulkSet(.needsReview) }
                         )
+                        if selected.count >= 2 {
+                            Button {
+                                combining = CombineSelection(charges: combineCandidates)
+                            } label: {
+                                Label("Combine charges", systemImage: "rectangle.stack.badge.plus")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!CombineSelection.valid(combineCandidates) ||
+                                combineCandidates.count != selected.count || combineCandidates.contains { $0.state == .queued })
+                        }
                     }
                     if !undoActions.isEmpty {
                         HStack {
@@ -516,6 +532,110 @@ struct InboxView: View {
     }
 }
 
+struct CombineSelection: Identifiable {
+    let id = UUID()
+    let charges: [TransactionRecord]
+    var attempts: [ExportAttempt] = []
+
+    static func valid(_ charges: [TransactionRecord]) -> Bool {
+        charges.count >= 2 && charges.count <= 100 && Set(charges.map(\.id)).count == charges.count &&
+        Set(charges.map(\.currencyCode)).count == 1 && charges.allSatisfy(\.canCombine) &&
+        charges.reduce(Int64(0)) { $0 + Int64($1.amountMinor) } <= Int64(Int32.max)
+    }
+}
+
+struct CombineChargesView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var modelContext
+    @Environment(AppSession.self) private var session
+    let selection: CombineSelection
+    let onCombined: () -> Void
+    @State private var name = ""
+    @State private var saving = false
+    @State private var error: String?
+
+    private var total: Int { selection.charges.reduce(0) { $0 + $1.amountMinor } }
+    private var currency: String { selection.charges.first?.currencyCode ?? "USD" }
+    private var title: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var eligible: Bool {
+        CombineSelection.valid(selection.charges) &&
+        (selection.attempts.isEmpty
+         ? selection.charges.allSatisfy { $0.state != .queued }
+         : selection.attempts.count == selection.charges.count &&
+           selection.attempts.allSatisfy { $0.status == "queued" && $0.splitwiseExpenseID == nil } &&
+           selection.charges.allSatisfy { $0.state == .queued })
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Combined charge") {
+                    TextField("Name (e.g. Weekend trip)", text: $name)
+                    LabeledContent("Total") { Text(Decimal(total) / 100, format: .currency(code: currency)).fontWeight(.semibold) }
+                    Text("Uses the most recent transaction date. All charges must be in the same currency.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Section("\(selection.charges.count) original charges") {
+                    ForEach(selection.charges) { charge in
+                        LabeledContent(charge.displayDescription) {
+                            Text(charge.amount, format: .currency(code: charge.currencyCode))
+                        }
+                    }
+                }
+                if !selection.attempts.isEmpty {
+                    Text("The selected queued splits will be replaced by one new charge in Review using the sum of the original charges. Choose the split total, people and shares again before publishing.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                if let error { Text(error).foregroundStyle(.red) }
+                Button(saving ? "Combining…" : "Combine charges") { Task { await combine() } }
+                    .disabled(saving || !eligible || title.isEmpty || title.utf16.count > 200 || session.isRefreshingTransactions)
+            }
+            .navigationTitle("Combine transactions")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) } }
+            .interactiveDismissDisabled(saving)
+        }
+    }
+
+    private func combine() async {
+        guard !saving, eligible, !title.isEmpty, title.utf16.count <= 200 else { return }
+        saving = true; defer { saving = false }
+        do {
+            let records = selection.charges
+            if !session.isDemoMode {
+                await session.syncReviewDecisions(in: modelContext)
+                guard eligible, records.allSatisfy({ !$0.reviewNeedsSync }) else {
+                    error = "Review changes are still syncing. Refresh and try again."; return
+                }
+                let response: CombinedChargeResponse = try await session.api.request("/v1/transactions/combine", method: "POST",
+                    body: CombinedChargeRequest(id: selection.id, name: title, transactionIDs: records.map(\.id)))
+                guard response.id == selection.id else { error = "Unexpected combination response."; return }
+            }
+            // The server has committed the combination. Hide the original charges
+            // locally and retire any selected, never-published outbox attempts.
+            records.forEach { $0.isRemovedFromSource = true }
+            selection.attempts.forEach { $0.status = "combined" }
+            if session.isDemoMode {
+                let charge = TransactionRecord(id: selection.id, source: .csv, accountName: "Combined charges", merchant: title,
+                    originalDescription: records.map(\.merchant).joined(separator: " · "), date: records.map(\.date).max() ?? .now,
+                    amountMinor: total, currencyCode: currency, isDemo: true)
+                charge.isCombined = true
+                modelContext.insert(charge)
+            }
+            try modelContext.save()
+            onCombined()
+            if !session.isDemoMode {
+                await session.refreshTransactions(in: modelContext, bypassThrottle: true)
+            }
+            dismiss()
+        } catch {
+            self.error = errorMessage(error)
+        }
+    }
+
+    private func errorMessage(_ error: Error) -> String { "Could not combine charges: \(error.localizedDescription)" }
+}
+
 struct InboxBulkActionBar: View {
     let count: Int
     let markPersonal: () -> Void
@@ -586,6 +706,8 @@ struct SplitEditorView: View {
     @State private var descriptionText: String
     @State private var totalText = ""
     @State private var saveError: String?
+    @State private var confirmingUncombine = false
+    @State private var separating = false
 
     private var customDescription: String? { ExpenseDescription.customTitle(descriptionText) }
     private var descriptionIsValid: Bool { (customDescription?.utf16.count ?? 0) <= ExpenseDescription.maxTitleLength }
@@ -668,6 +790,9 @@ struct SplitEditorView: View {
         Form {
             Section {
                 LabeledContent("Merchant", value: transaction.merchant)
+                if transaction.isCombined == true {
+                    LabeledContent("Original charges", value: transaction.originalDescription)
+                }
                 LabeledContent("Original charge") { Text(transaction.amount, format: .currency(code: transaction.currencyCode)).fontWeight(.semibold) }
                 LabeledContent("Date", value: expenseDate.formatted(InboxMonth.dayFormat.year()))
                 LabeledContent("Category", value: TransactionClassification.category(for: transaction).name)
@@ -706,6 +831,10 @@ struct SplitEditorView: View {
                     Button(transaction.state == .personal ? "Return to splitting review" : "Mark as personal — exclude from splitting") {
                         session.classify(transaction, as: transaction.state == .personal ? .needsReview : .personal, in: modelContext)
                     }
+                }
+                if transaction.isCombined == true && transaction.canClassify && !session.isDemoMode {
+                    Button("Separate original charges", role: .destructive) { confirmingUncombine = true }
+                        .disabled(separating || session.isRefreshingTransactions)
                 }
                 if transaction.state == .personal { Text("Personal transaction. It cannot be approved or published unless you return it to review.") }
                 if transaction.isCredit { Text("Credit or refund. This is not a splittable charge.") }
@@ -789,6 +918,11 @@ struct SplitEditorView: View {
             }
         }
         .navigationTitle(editingDraft == nil ? "Split expense" : "Edit queued split").navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("Separate this combined charge?", isPresented: $confirmingUncombine, titleVisibility: .visible) {
+            Button("Return originals to Review", role: .destructive) { Task { await separateCharges() } }
+        } message: {
+            Text("The combined charge will be removed. Its original charges will return to the review inbox.")
+        }
         .toolbar {
             if editingDraft != nil {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
@@ -843,6 +977,20 @@ struct SplitEditorView: View {
             transaction.customDescription = previous
             saveError = "Could not save your description."
         }
+    }
+    private func separateCharges() async {
+        guard !separating, transaction.isCombined == true, transaction.canClassify else { return }
+        separating = true; defer { separating = false }
+        do {
+            await session.syncReviewDecisions(in: modelContext)
+            guard transaction.canClassify, !transaction.reviewNeedsSync else { saveError = "Refresh reviews first."; return }
+            struct Response: Decodable {}
+            let _: Response = try await session.api.request("/v1/transactions/\(transaction.id.uuidString)/uncombine", method: "POST")
+            transaction.isRemovedFromSource = true
+            try modelContext.save()
+            await session.refreshTransactions(in: modelContext, bypassThrottle: true)
+            dismiss()
+        } catch { saveError = error.localizedDescription }
     }
     private func approve() {
         guard canSaveSplit, !selected.isEmpty, amountIsValid, descriptionIsValid, let splitTotal,
