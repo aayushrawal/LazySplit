@@ -53,6 +53,10 @@ final class AppSession {
     var isRefreshingTransactions = false
     var transactionRefreshError: String?
     var reviewSyncError: String?
+    var outboxSyncError: String?
+    var isSyncingOutbox = false
+    var isPublishingOutbox = false
+    @ObservationIgnored private var outboxSyncTask: Task<Void, Never>?
     @ObservationIgnored private var pendingReviews: [UUID: TransactionRecord] = [:]
     @ObservationIgnored private var reviewSyncTask: Task<Void, Never>?
     @ObservationIgnored private var scheduledReviewSync: Task<Void, Never>?
@@ -62,7 +66,9 @@ final class AppSession {
 
     func refreshTransactions(in context: ModelContext, force: Bool = false, bypassThrottle: Bool = false) async {
         guard !isDemoMode, isAuthenticated, !isRefreshingTransactions else { return }
-        if !force, !bypassThrottle, let lastRefreshFinishedAt, Date.now.timeIntervalSince(lastRefreshFinishedAt) < 30 { return }
+        if !force, !bypassThrottle, let lastRefreshFinishedAt, Date.now.timeIntervalSince(lastRefreshFinishedAt) < 30 {
+            await syncOutbox(in: context); return
+        }
         let sessionToken = KeychainStore.read("sessionToken")
         guard sessionToken != nil else { return }
         isRefreshingTransactions = true
@@ -144,8 +150,130 @@ final class AppSession {
             UserDefaults.standard.set(result.syncTimestamp, forKey: Self.transactionSyncKey)
             lastRefreshFinishedAt = .now
             transactionRefreshError = nil
+            await syncOutbox(in: context)
         } catch {
             transactionRefreshError = "Could not refresh transactions: \(error.localizedDescription)"
+        }
+    }
+
+    /// Back up legacy and offline drafts, then reconcile against server revisions.
+    /// Both the draft UUID and idempotency key survive a reinstall.
+    func syncOutbox(in context: ModelContext) async {
+        guard !isDemoMode, isAuthenticated, !isPublishingOutbox, let token = KeychainStore.read("sessionToken") else { return }
+        if let active = outboxSyncTask { await active.value }
+        guard !isDemoMode, isAuthenticated, !isPublishingOutbox, KeychainStore.read("sessionToken") == token else { return }
+        if let active = outboxSyncTask { await active.value; return }
+        let task = Task { [weak self] in
+            guard let self else { return }
+            self.isSyncingOutbox = true
+            await self.reconcileOutbox(in: context, token: token)
+            self.isSyncingOutbox = false
+            self.outboxSyncTask = nil
+        }
+        outboxSyncTask = task
+        await task.value
+    }
+
+    private func reconcileOutbox(in context: ModelContext, token: String) async {
+        do {
+            let remote: RemoteOutbox = try await api.request("/v1/outbox", sessionToken: token)
+            guard !isDemoMode, isAuthenticated, KeychainStore.read("sessionToken") == token else { return }
+            let drafts = try context.fetch(FetchDescriptor<SplitDraft>())
+            var byDraft = Dictionary(uniqueKeysWithValues: drafts.map { ($0.id, $0) })
+            var byAttempt = Dictionary(grouping: try context.fetch(FetchDescriptor<ExportAttempt>()), by: \.draftID)
+            let ids = Array(Set(drafts.map(\.transactionID) + remote.drafts.map { $0.snapshot.transactionID }))
+            let transactions: [TransactionRecord]
+            if ids.isEmpty { transactions = [] }
+            else { transactions = try context.fetch(FetchDescriptor<TransactionRecord>(predicate: #Predicate { ids.contains($0.id) && !$0.isDemo })) }
+            let byTransaction = Dictionary(uniqueKeysWithValues: transactions.map { ($0.id, $0) })
+            var failures: [String] = []
+            for item in remote.drafts {
+                let s = item.snapshot
+                let terminal = ["published", "combined", "removed"].contains(item.status)
+                guard let charge = byTransaction[s.transactionID] else {
+                    if !terminal { failures.append("Backed-up drafts will appear once transaction history finishes syncing.") }
+                    continue
+                }
+                let existing = byDraft[s.draftID]
+                if terminal && existing == nil && item.status != "published" { continue }
+                if let existing, existing.needsBackup, existing.backupChangeID != item.changeID, !terminal {
+                    // A newer server revision conflicts with an unsent local edit.
+                    if (existing.backupRevision ?? 0) != item.revision {
+                        failures.append("A draft changed on another device. Your local copy is retained.")
+                    }
+                    continue
+                }
+                let draft = existing ?? SplitDraft(transactionID: s.transactionID)
+                let attempt = byAttempt[s.draftID]?.first(where: { $0.id == s.attemptID }) ?? byAttempt[s.draftID]?.first ?? ExportAttempt(draftID: s.draftID)
+                if existing == nil {
+                    draft.id = s.draftID; context.insert(draft); byDraft[draft.id] = draft
+                }
+                if byAttempt[s.draftID] == nil {
+                    attempt.id = s.attemptID; context.insert(attempt); byAttempt[s.draftID] = [attempt]
+                }
+                if existing == nil || draft.backupRevision != item.revision || draft.backupChangeID != item.changeID {
+                    let old = draft.participants
+                    let participants = s.participants.map { SplitParticipant(splitwiseUserID: $0.userID, displayName: $0.displayName, owedMinor: $0.owedMinor, paidMinor: $0.paidMinor) }
+                    participants.forEach { context.insert($0) }
+                    draft.participants = participants; old.forEach { context.delete($0) }
+                    draft.splitwiseGroupID = s.groupID; draft.splitKind = s.splitKind; draft.createdAt = s.createdAt
+                    draft.expenseDescription = s.merchant; draft.expenseAmountMinor = s.amountMinor; draft.expenseDate = s.date
+                    if !terminal || item.status == "published" { charge.customDescription = s.customDescription }
+                }
+                if draft.backupRevision != item.revision { draft.backupRevision = item.revision }
+                if draft.backupChangeID != item.changeID { draft.backupChangeID = item.changeID }
+                if draft.backedUpChangeID != item.changeID { draft.backedUpChangeID = item.changeID }
+                if attempt.idempotencyKey != s.idempotencyKey { attempt.idempotencyKey = s.idempotencyKey }
+                if attempt.status != item.status {
+                    // Keep a locally recorded failure if the server has not attempted publication yet.
+                    if !(attempt.status == "failed" && item.status == "queued") { attempt.status = item.status }
+                }
+                if attempt.splitwiseExpenseID != item.expenseID { attempt.splitwiseExpenseID = item.expenseID }
+                if existing == nil { attempt.attemptedAt = s.attemptedAt }
+                if item.status == "published" {
+                    if charge.state != .published { charge.state = .published }
+                    if attempt.errorMessage != nil { attempt.errorMessage = nil }
+                }
+                else if !terminal && !charge.isRemovedFromSource {
+                    let state: ReviewState = attempt.status == "failed" ? .failed : .queued
+                    if charge.state != state { charge.state = state }
+                }
+            }
+            var changes: [OutboxBackupChange] = []
+            for (id, draft) in byDraft where draft.needsBackup {
+                guard let charge = byTransaction[draft.transactionID], !charge.isRemovedFromSource, !charge.isCredit,
+                      let attempt = byAttempt[id]?.first, ["queued", "failed", "publishing"].contains(attempt.status) else { continue }
+                if attempt.status == "publishing" { attempt.status = "failed" }
+                let body = draft.payload(for: charge)
+                // Freeze defaults for drafts created by older versions, so a later
+                // bank update cannot silently change the approved publish payload.
+                if draft.expenseDescription == nil { draft.expenseDescription = body.merchant }
+                if draft.expenseAmountMinor == nil { draft.expenseAmountMinor = body.amountMinor }
+                if draft.expenseDate == nil { draft.expenseDate = body.date }
+                let changeID = draft.backupChangeID ?? UUID(); draft.backupChangeID = changeID
+                let snapshot = OutboxSnapshot(draftID: id, transactionID: charge.id, attemptID: attempt.id, idempotencyKey: attempt.idempotencyKey,
+                    merchant: body.merchant, customDescription: charge.customDescription, date: body.date, createdAt: draft.createdAt, attemptedAt: attempt.attemptedAt,
+                    amountMinor: body.amountMinor, currencyCode: body.currencyCode, groupID: body.groupID, splitKind: draft.splitKind,
+                    participants: draft.participants.map { OutboxBackupParticipant(userID: $0.splitwiseUserID, displayName: $0.displayName, owedMinor: $0.owedMinor, paidMinor: $0.paidMinor) },
+                    status: attempt.status == "failed" ? "failed" : "queued")
+                changes.append(OutboxBackupChange(snapshot: snapshot, changeID: changeID, revision: draft.backupRevision ?? 0))
+            }
+            try context.save() // Persist mutation IDs before any network request.
+            for start in stride(from: 0, to: changes.count, by: 50) {
+                let batch = Array(changes[start..<min(start + 50, changes.count)])
+                let reply: OutboxBackupResults = try await api.request("/v1/outbox", method: "PUT", body: OutboxBackupBatch(changes: batch), sessionToken: token)
+                guard !isDemoMode, isAuthenticated, KeychainStore.read("sessionToken") == token else { return }
+                for result in reply.results {
+                    if let error = result.error { failures.append(error); continue }
+                    guard let draft = byDraft[result.draftID], let revision = result.revision, let changeID = result.changeID else { continue }
+                    draft.backupRevision = revision; draft.backedUpChangeID = changeID
+                }
+                try context.save()
+            }
+            outboxSyncError = failures.first
+        } catch {
+            guard !isDemoMode, isAuthenticated, KeychainStore.read("sessionToken") == token else { return }
+            outboxSyncError = "Outbox backup pending. Drafts are still on this phone; retry when connected. \(error.localizedDescription)"
         }
     }
 

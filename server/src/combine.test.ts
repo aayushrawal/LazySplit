@@ -33,6 +33,7 @@ test("combining locks owned source charges, creates one aggregate and is idempot
       if (sql.includes("UPDATE transactions SET combined_into=")) {
         assert.deepEqual(values, [aggregate,user,ids]); linked++; return { rows: [], rowCount: 2 };
       }
+      if (sql.includes("UPDATE outbox_backups SET retired=true")) { assert.deepEqual(values, [user,ids]); return {rows:[],rowCount:2}; }
       throw new Error("Unexpected query");
     },
     release() {}

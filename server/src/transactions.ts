@@ -60,6 +60,7 @@ export async function transactionRoutes(app: FastifyInstance): Promise<void> {
         VALUES($1,$2,'csv',$3,$4,$5,$6,$7,'needsReview',$8,true)`,
         [body.id, request.userID, body.name, source.rows.map(row => row.merchant).join(" · "), source.rows[0]!.transaction_date, total, currency, "combined:" + body.id]);
       await client.query("UPDATE transactions SET combined_into=$1,updated_at=now() WHERE user_id=$2 AND id=ANY($3::uuid[])", [body.id, request.userID, body.transactionIDs]);
+      await client.query("UPDATE outbox_backups SET retired=true,updated_at=now() WHERE user_id=$1 AND transaction_id=ANY($2::uuid[])", [request.userID, body.transactionIDs]);
       return { id: body.id };
     });
   });

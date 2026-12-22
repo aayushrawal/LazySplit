@@ -1019,6 +1019,7 @@ struct SplitEditorView: View {
         }
         if let existing = rules.first(where: { $0.normalizedMerchant == TransactionFingerprint.normalize(transaction.merchant) }) { existing.confirmations += 1; existing.updatedAt = .now }
         else { modelContext.insert(SuggestionRule(merchant: transaction.merchant, participantIDs: ids, participantNames: participants.map(\.displayName), splitKind: draft.splitKind)) }
+        Task { await session.syncOutbox(in: modelContext) }
     }
 
     private func saveEdits(to draft: SplitDraft, participants: [SplitParticipant], total: Int) {
@@ -1033,14 +1034,18 @@ struct SplitEditorView: View {
         transaction.customDescription = customDescription
         participants.forEach { modelContext.insert($0) }
         draft.participants = participants
+        let previousBackupChange = draft.backupChangeID
+        draft.backupChangeID = UUID()
         do {
             try modelContext.save()
             oldParticipants.forEach { modelContext.delete($0) }
+            Task { await session.syncOutbox(in: modelContext) }
             dismiss()
         } catch {
             // Revert just this edit; unrelated local changes may be awaiting autosave.
             (draft.splitwiseGroupID, draft.splitKind, draft.expenseDescription, draft.expenseAmountMinor, draft.expenseDate, transaction.customDescription) = old
             draft.participants = oldParticipants
+            draft.backupChangeID = previousBackupChange
             participants.forEach { modelContext.delete($0) }
             saveError = "Could not save the changes to this split."
         }

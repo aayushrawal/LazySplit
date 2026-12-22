@@ -427,6 +427,23 @@ struct ConnectedAccountSummary: Identifiable, Decodable {
 struct PublishParticipant: Encodable, Sendable { let userID: Int; let owedMinor: Int; let paidMinor: Int }
 struct PublishBody: Encodable, Sendable { let draftID: UUID; let transactionID: UUID; let merchant: String; let date: Date; let amountMinor: Int; let currencyCode: String; let groupID: Int?; let participants: [PublishParticipant] }
 private struct PublishResponse: Decodable { let expenseID: Int }
+struct OutboxBackupParticipant: Codable, Sendable {
+    let userID: Int; let displayName: String; let owedMinor: Int; let paidMinor: Int
+}
+struct OutboxSnapshot: Codable, Sendable {
+    let draftID: UUID; let transactionID: UUID; let attemptID: UUID; let idempotencyKey: String
+    let merchant: String; let customDescription: String?; let date: Date; let createdAt: Date; let attemptedAt: Date
+    let amountMinor: Int; let currencyCode: String; let groupID: Int?; let splitKind: String
+    let participants: [OutboxBackupParticipant]; let status: String
+}
+struct OutboxBackupChange: Encodable, Sendable { let snapshot: OutboxSnapshot; let changeID: UUID; let revision: Int }
+struct OutboxBackupBatch: Encodable, Sendable { let changes: [OutboxBackupChange] }
+struct OutboxBackupResult: Decodable, Sendable { let draftID: UUID; let revision: Int?; let changeID: UUID?; let error: String? }
+struct OutboxBackupResults: Decodable, Sendable { let results: [OutboxBackupResult] }
+struct RemoteOutboxDraft: Decodable, Sendable {
+    let snapshot: OutboxSnapshot; let revision: Int; let changeID: UUID; let status: String; let expenseID: Int?
+}
+struct RemoteOutbox: Decodable, Sendable { let drafts: [RemoteOutboxDraft] }
 struct CombinedChargeRequest: Encodable, Sendable {
     let id: UUID
     let name: String

@@ -5,6 +5,29 @@ import PDFKit
 @testable import LazySplit
 
 final class CSVImporterTests: XCTestCase {
+    @MainActor func testOutboxBackupRevisionAndPendingTotals() throws {
+        let usd = TransactionRecord(source: .csv, accountName: "Card", merchant: "Meal", date: .now, amountMinor: 5000, state: .queued)
+        let eur = TransactionRecord(source: .csv, accountName: "Card", merchant: "Train", date: .now, amountMinor: 2300, currencyCode: "EUR", state: .failed)
+        let draft = SplitDraft(transactionID: usd.id, expenseAmountMinor: 4200)
+        let failed = SplitDraft(transactionID: eur.id)
+        XCTAssertTrue(draft.needsBackup) // Existing drafts are picked up after an upgrade.
+        let change = UUID(); draft.backupChangeID = change; draft.backupRevision = 1; draft.backedUpChangeID = change
+        XCTAssertFalse(draft.needsBackup)
+        draft.backupChangeID = UUID(); XCTAssertTrue(draft.needsBackup)
+        let totals = OutboxPublishing.pendingTotals([(draft, usd, "queued"), (failed, eur, "failed"), (draft, usd, "published"), (draft, usd, "combined"), (draft, usd, "removed")])
+        XCTAssertEqual(totals, ["USD": 4200, "EUR": 2300])
+        let container = try ModelContainer(for: TransactionRecord.self, SplitDraft.self, SplitParticipant.self, ExportAttempt.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let context = container.mainContext
+        context.insert(usd); context.insert(eur); context.insert(draft)
+        try context.save()
+        let ids = [usd.id]
+        let recovered = try ModelContext(container).fetch(FetchDescriptor<TransactionRecord>(predicate: #Predicate { ids.contains($0.id) && !$0.isDemo }))
+        XCTAssertEqual(recovered.map(\.id), ids)
+        let recoveredDraft = try ModelContext(container).fetch(FetchDescriptor<SplitDraft>()).first
+        XCTAssertEqual(recoveredDraft?.backupRevision, 1)
+        XCTAssertEqual(recoveredDraft?.backedUpChangeID, change)
+    }
+
     @MainActor func testCombineSelectionValidatesCurrencyAndOriginalCharges() {
         let first = TransactionRecord(source: .csv, accountName: "Card A", merchant: "Cafe", date: .now, amountMinor: 1750)
         let second = TransactionRecord(source: .csv, accountName: "Card B", merchant: "Taxi", date: .now, amountMinor: 2250)

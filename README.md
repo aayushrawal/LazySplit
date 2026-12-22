@@ -108,3 +108,4 @@ For a personal or invite-only beta, start with **1 shared vCPU, 2 GB RAM, and 20
 - Pending transactions cannot be published.
 - Every Splitwise export carries a `LazySplit:<UUID>` marker and is checked before retrying.
 - No expense is published without explicit approval.
+- Unpublished Outbox drafts are automatically backed up to the authenticated user's backend account, including custom descriptions and totals, participants, shares, and the original retry key. Existing local drafts are backed up on the next connected refresh after updating. The Outbox displays backup status and currency-separated unpublished totals; wait for **Drafts backed up** before uninstalling or switching devices. Offline changes remain on-device until synced. Combining charges retires their previous backups so they cannot reappear after reinstalling.

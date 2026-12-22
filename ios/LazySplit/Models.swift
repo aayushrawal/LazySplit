@@ -183,6 +183,10 @@ final class SplitDraft {
     var expenseDescription: String?
     var expenseAmountMinor: Int?
     var expenseDate: Date?
+    // Optional fields permit lightweight migration of existing on-device drafts.
+    var backupRevision: Int?
+    var backupChangeID: UUID?
+    var backedUpChangeID: UUID?
     @Relationship(deleteRule: .cascade, inverse: \SplitParticipant.draft) var participants: [SplitParticipant]
 
     init(transactionID: UUID, splitwiseGroupID: Int? = nil, splitKind: String = "equal", participants: [SplitParticipant] = [], expenseDescription: String? = nil, expenseAmountMinor: Int? = nil, expenseDate: Date? = nil) {
@@ -207,6 +211,8 @@ final class SplitDraft {
         attempt.splitwiseExpenseID == nil && transaction.state == .queued && !transaction.isDeleted &&
         !transaction.isRemovedFromSource && !transaction.isCredit
     }
+
+    var needsBackup: Bool { backupRevision == nil || backupChangeID != backedUpChangeID }
 }
 
 @Model

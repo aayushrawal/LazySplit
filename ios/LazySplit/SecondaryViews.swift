@@ -369,6 +369,14 @@ enum OutboxPublishing {
         transaction.state != .personal && transaction.state != .pending && transaction.state != .published &&
         !transaction.isCredit && !transaction.isRemovedFromSource
     }
+
+    static func pendingTotals(_ expenses: [(draft: SplitDraft, transaction: TransactionRecord, status: String)]) -> [String: Int64] {
+        var totals: [String: Int64] = [:]
+        for expense in expenses where isEligible(status: expense.status, transaction: expense.transaction) || expense.status == "publishing" {
+            totals[expense.transaction.currencyCode, default: 0] += Int64(expense.draft.expenseAmountMinor ?? expense.transaction.amountMinor)
+        }
+        return totals
+    }
 }
 
 struct OutboxView: View {
@@ -415,8 +423,32 @@ struct OutboxView: View {
     var body: some View {
         let visible = rows
         let eligible = visible.filter(\.eligible)
+        let pending = visible.filter { $0.eligible || $0.attempt.status == "publishing" }
+        let totals = OutboxPublishing.pendingTotals(visible.map { ($0.draft, $0.transaction, $0.attempt.status) })
         List {
             if session.isDemoMode { Text("Publishing to Splitwise is unavailable in demo mode.").foregroundStyle(.secondary) }
+            Section {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Pending unpublished").font(.subheadline).foregroundStyle(.secondary)
+                    if totals.isEmpty { Text("No pending expenses").font(.headline) }
+                    ForEach(totals.keys.sorted(), id: \.self) { currency in
+                        Text(Decimal(totals[currency] ?? 0) / 100, format: .currency(code: currency))
+                            .font(.title2.weight(.semibold)).monospacedDigit()
+                    }
+                    Text("\(pending.count) expenses • total to publish").font(.caption).foregroundStyle(.secondary)
+                    if !session.isDemoMode {
+                        let waiting = pending.filter { $0.draft.needsBackup }.count
+                        if session.isSyncingOutbox { Label("Backing up…", systemImage: "arrow.triangle.2.circlepath").font(.caption) }
+                        else if waiting > 0 { Label("\(waiting) drafts awaiting backup", systemImage: "icloud.slash").font(.caption).foregroundStyle(.orange) }
+                        else if session.outboxSyncError == nil { Label("Drafts backed up", systemImage: "checkmark.icloud").font(.caption).foregroundStyle(.secondary) }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                if let error = session.outboxSyncError, !session.isDemoMode {
+                    Text(error).font(.footnote).foregroundStyle(.orange)
+                    Button("Retry backup") { Task { await session.refreshTransactions(in: modelContext, bypassThrottle: true) } }
+                        .disabled(session.isSyncingOutbox)
+                }
+            }
             if let resultMessage { Text(resultMessage).font(.subheadline) }
             if visible.isEmpty { ContentUnavailableView("Outbox is empty", systemImage: "paperplane", description: Text("Approved splits appear here before publishing.")) }
             ForEach(visible) { row in
@@ -446,6 +478,8 @@ struct OutboxView: View {
             }
         }
         .disabled(publishing)
+        .task { await session.syncOutbox(in: modelContext) }
+        .refreshable { await session.refreshTransactions(in: modelContext, bypassThrottle: true) }
         .navigationTitle("Outbox")
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -535,10 +569,13 @@ struct OutboxView: View {
         publishing = true; defer { publishing = false }
         resultMessage = nil
         await session.syncReviewDecisions(in: modelContext)
+        await session.syncOutbox(in: modelContext)
+        session.isPublishingOutbox = true
+        defer { session.isPublishingOutbox = false }
         var sent = 0, failed = 0
         for row in rows where ids.contains(row.id) {
             guard session.isAuthenticated, !session.isDemoMode, KeychainStore.read("sessionToken") == token else { break }
-            guard row.eligible, !row.transaction.reviewNeedsSync else { continue }
+            guard row.eligible, !row.transaction.reviewNeedsSync, !row.draft.needsBackup else { continue }
             let attempt = row.attempt, transaction = row.transaction
             let body = row.draft.payload(for: transaction)
             attempt.status = "publishing"; try? modelContext.save()

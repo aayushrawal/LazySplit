@@ -81,6 +81,15 @@ export async function splitwiseRoutes(app: FastifyInstance): Promise<void> {
       }
       const prior = await client.query("SELECT id FROM split_drafts WHERE user_id=$1 AND transaction_id=$2 AND id<>$3", [request.userID, body.transactionID, body.draftID]);
       if (prior.rowCount) throw Object.assign(new Error("This charge already has a publishing attempt. Retry the original draft instead."), { statusCode: 409 });
+      const backup = (await client.query("SELECT id,snapshot FROM outbox_backups WHERE user_id=$1 AND transaction_id=$2 AND NOT retired", [request.userID,body.transactionID])).rows[0];
+      if (backup) {
+        const s = backup.snapshot;
+        const shares = (participants: {userID:number;owedMinor:number;paidMinor:number}[]) => JSON.stringify(participants.map(p => [p.userID,p.owedMinor,p.paidMinor]).sort((a,b) => a[0]! - b[0]!));
+        if (backup.id !== body.draftID.toLowerCase() || s.idempotencyKey !== key || s.merchant !== body.merchant || s.amountMinor !== body.amountMinor ||
+            s.currencyCode !== body.currencyCode || (s.groupID ?? null) !== (body.groupID ?? null) || Date.parse(s.date) !== Date.parse(body.date) || shares(s.participants) !== shares(body.participants)) {
+          throw Object.assign(new Error("The approved split differs from its backup. Sync the Outbox before publishing."), { statusCode: 409 });
+        }
+      }
       if (source.rows[0].is_combined) {
         const members = await client.query("SELECT amount_minor,currency_code,deleted_at,pending,is_credit FROM transactions WHERE user_id=$1 AND combined_into=$2 FOR UPDATE", [request.userID, body.transactionID]);
         if (members.rows.length < 2 || members.rows.some(row => row.deleted_at || row.pending || row.is_credit || Number(row.amount_minor) <= 0 || row.currency_code !== source.rows[0].currency_code) ||
@@ -88,7 +97,9 @@ export async function splitwiseRoutes(app: FastifyInstance): Promise<void> {
           throw Object.assign(new Error("The original charges changed since combining. This combined expense cannot be published."), { statusCode: 409 });
         }
       }
-      return publishExpense(request.userID, body);
+      const expenseID = await publishExpense(request.userID, body);
+      await client.query("UPDATE transactions SET review_state='published',updated_at=now() WHERE id=$1 AND user_id=$2", [body.transactionID,request.userID]);
+      return expenseID;
     });
     const responseBody = { expenseID: result };
     await pool.query("UPDATE idempotency_keys SET status_code=200,response=$1::jsonb WHERE user_id=$2 AND idempotency_key=$3", [JSON.stringify(responseBody), request.userID, key]);

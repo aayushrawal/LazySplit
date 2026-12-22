@@ -11,6 +11,7 @@ import { parseJSONBody } from "./http.js";
 import { plaidRoutes } from "./plaid.js";
 import { splitwiseRoutes } from "./splitwise.js";
 import { transactionRoutes } from "./transactions.js";
+import { outboxRoutes } from "./outbox.js";
 
 const app = Fastify({ logger: { redact: [
   "req.headers.authorization", "req.body.identityToken", "req.body.publicToken", "req.body.public_token",
@@ -46,6 +47,7 @@ app.get("/plaid/callback", async (_request, reply) => {
 </main></body></html>`);
 });
 await app.register(authRoutes); await app.register(plaidRoutes); await app.register(splitwiseRoutes); await app.register(friendRoutes); await app.register(transactionRoutes); await app.register(deviceRoutes);
+await app.register(outboxRoutes);
 app.post("/internal/digests/run", async (request, reply) => {
   if (request.headers.authorization !== `Bearer ${config.SESSION_SECRET}`) return reply.code(401).send({ message: "Unauthorized" });
   return { sent: await sendDueDigests() };

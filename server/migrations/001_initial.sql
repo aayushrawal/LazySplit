@@ -142,6 +142,18 @@ CREATE TABLE IF NOT EXISTS split_drafts (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS outbox_backups (
+  id uuid PRIMARY KEY,
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  transaction_id uuid NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+  snapshot jsonb NOT NULL,
+  change_id uuid NOT NULL,
+  revision integer NOT NULL DEFAULT 1,
+  retired boolean NOT NULL DEFAULT false,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS outbox_active_transaction_idx ON outbox_backups(user_id, transaction_id) WHERE NOT retired;
+
 CREATE TABLE IF NOT EXISTS idempotency_keys (
   user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   idempotency_key text NOT NULL,
