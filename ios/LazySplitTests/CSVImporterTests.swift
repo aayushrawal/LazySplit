@@ -5,6 +5,16 @@ import PDFKit
 @testable import LazySplit
 
 final class CSVImporterTests: XCTestCase {
+    @MainActor func testLegacyDemoAccountNameDoesNotHideRealOutboxCharge() {
+        let real = TransactionRecord(source: .csv, accountName: "Sapphire • 4242", merchant: "Real hotel", date: .now, amountMinor: 6840, state: .queued)
+        XCTAssertFalse(DemoData.isLegacyDemo(real))
+        XCTAssertTrue(DemoData.shouldDisplay(real, inDemoMode: false))
+        let linked = TransactionRecord(externalID: "real-linked-charge", source: .plaid, accountName: "Sapphire • 4242", merchant: "Taco Joint", date: .now, amountMinor: 6840, state: .queued)
+        XCTAssertFalse(DemoData.isLegacyDemo(linked)); XCTAssertTrue(DemoData.shouldDisplay(linked, inDemoMode: false))
+        let legacy = TransactionRecord(source: .plaid, accountName: "Sapphire • 4242", merchant: "Taco Joint", date: .now, amountMinor: 6840)
+        XCTAssertTrue(DemoData.isLegacyDemo(legacy)); XCTAssertFalse(DemoData.shouldDisplay(legacy, inDemoMode: false))
+    }
+
     @MainActor func testOutboxBackupRevisionAndPendingTotals() throws {
         let usd = TransactionRecord(source: .csv, accountName: "Card", merchant: "Meal", date: .now, amountMinor: 5000, state: .queued)
         let eur = TransactionRecord(source: .csv, accountName: "Card", merchant: "Train", date: .now, amountMinor: 2300, currencyCode: "EUR", state: .failed)

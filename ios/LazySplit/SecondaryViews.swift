@@ -414,8 +414,7 @@ struct OutboxView: View {
             .map { ($0.id, $0) })
         let byDraft = Dictionary(uniqueKeysWithValues: drafts.map { ($0.id, $0) })
         return attempts.compactMap { attempt in
-            guard attempt.status != "combined", let draft = byDraft[attempt.draftID], let transaction = byTransaction[draft.transactionID],
-                  transaction.state != .personal, !transaction.isCredit else { return nil }
+            guard attempt.status != "combined", let draft = byDraft[attempt.draftID], let transaction = byTransaction[draft.transactionID] else { return nil }
             return Row(attempt: attempt, draft: draft, transaction: transaction)
         }
     }
@@ -437,10 +436,11 @@ struct OutboxView: View {
                     }
                     Text("\(pending.count) expenses • total to publish").font(.caption).foregroundStyle(.secondary)
                     if !session.isDemoMode {
-                        let waiting = pending.filter { $0.draft.needsBackup }.count
+                        let waiting = visible.filter { !["published", "combined"].contains($0.attempt.status) && $0.draft.needsBackup }.count
                         if session.isSyncingOutbox { Label("Backing up…", systemImage: "arrow.triangle.2.circlepath").font(.caption) }
                         else if waiting > 0 { Label("\(waiting) drafts awaiting backup", systemImage: "icloud.slash").font(.caption).foregroundStyle(.orange) }
-                        else if session.outboxSyncError == nil { Label("Drafts backed up", systemImage: "checkmark.icloud").font(.caption).foregroundStyle(.secondary) }
+                        else if session.hasVerifiedOutboxBackup && session.outboxSyncError == nil { Label("Drafts backed up", systemImage: "checkmark.icloud").font(.caption).foregroundStyle(.secondary) }
+                        else if session.outboxSyncError == nil { Label("Backup not yet verified", systemImage: "icloud").font(.caption).foregroundStyle(.secondary) }
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
                 if let error = session.outboxSyncError, !session.isDemoMode {
@@ -544,6 +544,9 @@ struct OutboxView: View {
             VStack(alignment: .leading) {
                 Text(row.title)
                 Text(row.attempt.status.capitalized).font(.caption).foregroundStyle(.secondary)
+                if !row.eligible && ["queued", "failed"].contains(row.attempt.status) {
+                    Text("Not publishable — source charge is unavailable or has changed.").font(.caption).foregroundStyle(.secondary)
+                }
                 if row.attempt.status == "failed", let error = row.attempt.errorMessage {
                     Text(error).font(.caption).foregroundStyle(.secondary)
                 }
@@ -864,10 +867,14 @@ enum DemoData {
         SplitwiseFriend(id: 102, firstName: "Jordan", lastName: "Lee", sortOrder: 1, interactionCount: 7),
         SplitwiseFriend(id: 103, firstName: "Sam", lastName: "Patel", sortOrder: 2, interactionCount: 3)
     ]
-    private static let legacyAccountNames: Set<String> = ["Sapphire • 4242", "Freedom • 8811"]
-
     static func isLegacyDemo(_ transaction: TransactionRecord) -> Bool {
-        legacyAccountNames.contains(transaction.accountName)
+        guard transaction.accountID == nil, transaction.externalID == nil, transaction.originalDescription.isEmpty else { return false }
+        switch (transaction.accountName, transaction.merchant, transaction.amountMinor) {
+        case ("Sapphire • 4242", "Taco Joint", 6840), ("Sapphire • 4242", "United Airlines", 42819),
+             ("Freedom • 8811", "City Market", 9732), ("Freedom • 8811", "Lyft", 2487),
+             ("Sapphire • 4242", "Mountain Cabin", 61200): return true
+        default: return false
+        }
     }
 
     static func shouldDisplay(_ transaction: TransactionRecord, inDemoMode: Bool) -> Bool {

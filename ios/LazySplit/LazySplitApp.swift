@@ -56,6 +56,7 @@ final class AppSession {
     var outboxSyncError: String?
     var isSyncingOutbox = false
     var isPublishingOutbox = false
+    var hasVerifiedOutboxBackup = false
     @ObservationIgnored private var outboxSyncTask: Task<Void, Never>?
     @ObservationIgnored private var pendingReviews: [UUID: TransactionRecord] = [:]
     @ObservationIgnored private var reviewSyncTask: Task<Void, Never>?
@@ -184,17 +185,18 @@ final class AppSession {
             let ids = Array(Set(drafts.map(\.transactionID) + remote.drafts.map { $0.snapshot.transactionID }))
             let transactions: [TransactionRecord]
             if ids.isEmpty { transactions = [] }
-            else { transactions = try context.fetch(FetchDescriptor<TransactionRecord>(predicate: #Predicate { ids.contains($0.id) && !$0.isDemo })) }
+            else { transactions = try context.fetch(FetchDescriptor<TransactionRecord>(predicate: #Predicate { ids.contains($0.id) })) }
             let byTransaction = Dictionary(uniqueKeysWithValues: transactions.map { ($0.id, $0) })
             var failures: [String] = []
             for item in remote.drafts {
                 let s = item.snapshot
                 let terminal = ["published", "combined", "removed"].contains(item.status)
-                guard let charge = byTransaction[s.transactionID] else {
+                guard let charge = byTransaction[s.transactionID], !charge.isDemo else {
                     if !terminal { failures.append("Backed-up drafts will appear once transaction history finishes syncing.") }
                     continue
                 }
                 let existing = byDraft[s.draftID]
+                let preserveUnsent = terminal && existing?.needsBackup == true && existing?.backupChangeID != item.changeID
                 if terminal && existing == nil && item.status != "published" { continue }
                 if let existing, existing.needsBackup, existing.backupChangeID != item.changeID, !terminal {
                     // A newer server revision conflicts with an unsent local edit.
@@ -211,7 +213,7 @@ final class AppSession {
                 if byAttempt[s.draftID] == nil {
                     attempt.id = s.attemptID; context.insert(attempt); byAttempt[s.draftID] = [attempt]
                 }
-                if existing == nil || draft.backupRevision != item.revision || draft.backupChangeID != item.changeID {
+                if !preserveUnsent && (existing == nil || draft.backupRevision != item.revision || draft.backupChangeID != item.changeID) {
                     let old = draft.participants
                     let participants = s.participants.map { SplitParticipant(splitwiseUserID: $0.userID, displayName: $0.displayName, owedMinor: $0.owedMinor, paidMinor: $0.paidMinor) }
                     participants.forEach { context.insert($0) }
@@ -220,10 +222,14 @@ final class AppSession {
                     draft.expenseDescription = s.merchant; draft.expenseAmountMinor = s.amountMinor; draft.expenseDate = s.date
                     if !terminal || item.status == "published" { charge.customDescription = s.customDescription }
                 }
-                if draft.backupRevision != item.revision { draft.backupRevision = item.revision }
-                if draft.backupChangeID != item.changeID { draft.backupChangeID = item.changeID }
-                if draft.backedUpChangeID != item.changeID { draft.backedUpChangeID = item.changeID }
-                if attempt.idempotencyKey != s.idempotencyKey { attempt.idempotencyKey = s.idempotencyKey }
+                if !preserveUnsent {
+                    if draft.backupRevision != item.revision { draft.backupRevision = item.revision }
+                    if draft.backupChangeID != item.changeID { draft.backupChangeID = item.changeID }
+                    if draft.backedUpChangeID != item.changeID { draft.backedUpChangeID = item.changeID }
+                    if attempt.idempotencyKey != s.idempotencyKey { attempt.idempotencyKey = s.idempotencyKey }
+                } else {
+                    failures.append("A draft was resolved elsewhere before its local edit synced. The local copy is retained.")
+                }
                 if attempt.status != item.status {
                     // Keep a locally recorded failure if the server has not attempted publication yet.
                     if !(attempt.status == "failed" && item.status == "queued") { attempt.status = item.status }
@@ -241,8 +247,14 @@ final class AppSession {
             }
             var changes: [OutboxBackupChange] = []
             for (id, draft) in byDraft where draft.needsBackup {
-                guard let charge = byTransaction[draft.transactionID], !charge.isRemovedFromSource, !charge.isCredit,
-                      let attempt = byAttempt[id]?.first, ["queued", "failed", "publishing"].contains(attempt.status) else { continue }
+                guard let attempt = byAttempt[id]?.first, ["queued", "failed", "publishing", "removed"].contains(attempt.status) else { continue }
+                guard let charge = byTransaction[draft.transactionID] else {
+                    failures.append("A local draft is missing its source transaction. The draft has not been erased or backed up."); continue
+                }
+                guard DemoData.shouldDisplay(charge, inDemoMode: false) else { continue }
+                guard !charge.isRemovedFromSource, !charge.isCredit, attempt.status != "removed" else {
+                    failures.append("A local draft has an unavailable source charge. It remains on this phone and has not been backed up."); continue
+                }
                 if attempt.status == "publishing" { attempt.status = "failed" }
                 let body = draft.payload(for: charge)
                 // Freeze defaults for drafts created by older versions, so a later
@@ -271,8 +283,10 @@ final class AppSession {
                 try context.save()
             }
             outboxSyncError = failures.first
+            hasVerifiedOutboxBackup = failures.isEmpty
         } catch {
             guard !isDemoMode, isAuthenticated, KeychainStore.read("sessionToken") == token else { return }
+            hasVerifiedOutboxBackup = false
             outboxSyncError = "Outbox backup pending. Drafts are still on this phone; retry when connected. \(error.localizedDescription)"
         }
     }
@@ -337,6 +351,7 @@ final class AppSession {
                 guard !isDemoMode, KeychainStore.read("sessionToken") == token else { return }
                 for id in ids {
                     guard let record = context.model(for: id) as? TransactionRecord, !record.isDeleted,
+                          DemoData.shouldDisplay(record, inDemoMode: false),
                           record.reviewNeedsSync || (!record.reviewHasSynced && [.personal, .sharedDraft].contains(record.state)) else { continue }
                     pendingReviews[record.id] = record
                 }
@@ -347,6 +362,7 @@ final class AppSession {
                 var batch: [(id: UUID, state: ReviewState, version: Date)] = []
                 for (id, record) in records {
                     guard !record.isDeleted, !record.isRemovedFromSource,
+                          DemoData.shouldDisplay(record, inDemoMode: false),
                           [.needsReview, .personal, .sharedDraft, .queued].contains(record.state) else {
                         pendingReviews.removeValue(forKey: id); continue
                     }
@@ -377,6 +393,8 @@ final class AppSession {
         scheduledReviewSync?.cancel()
         pendingReviews.removeAll()
         reviewSyncError = nil
+        hasVerifiedOutboxBackup = false
+        outboxSyncError = nil
     }
 
     func useDemoMode() {

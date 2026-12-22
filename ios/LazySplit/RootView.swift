@@ -159,23 +159,12 @@ struct MainTabView: View {
     }
 
     private func prepareLocalDataForCurrentSession() {
+        // Demo data is filtered from the authenticated UI, never erased on launch.
+        // A name collision with an old demo account must not delete real drafts.
+        guard session.isDemoMode else { return }
         guard let transactions = try? modelContext.fetch(FetchDescriptor<TransactionRecord>()) else { return }
-        if session.isDemoMode {
-            guard !transactions.contains(where: \.isDemo) else { return }
-            DemoData.transactions.forEach(modelContext.insert)
-            try? modelContext.save()
-            return
-        }
-
-        let demoIDs = Set(transactions.filter { $0.isDemo || DemoData.isLegacyDemo($0) }.map(\.id))
-        guard !demoIDs.isEmpty else { return }
-        let drafts = (try? modelContext.fetch(FetchDescriptor<SplitDraft>())) ?? []
-        let exportAttempts = (try? modelContext.fetch(FetchDescriptor<ExportAttempt>())) ?? []
-        drafts.filter { demoIDs.contains($0.transactionID) }.forEach { draft in
-            exportAttempts.filter { $0.draftID == draft.id }.forEach(modelContext.delete)
-            modelContext.delete(draft)
-        }
-        transactions.filter { demoIDs.contains($0.id) }.forEach(modelContext.delete)
+        guard !transactions.contains(where: \.isDemo) else { return }
+        DemoData.transactions.forEach(modelContext.insert)
         try? modelContext.save()
     }
 }
